@@ -17,6 +17,12 @@ from app.config.db import get_db_pool
 from app.config.env import settings
 from app.exceptions import AppError
 from app.modules.auth import service as auth_service
+from app.modules.chat import service as chat_service
+from app.modules.chat.schemas import (
+    DeleteMessageInput,
+    RECALLED_MESSAGE_PLACEHOLDER,
+    SendMessageInput,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -68,7 +74,13 @@ def _extract_room_id(payload: object) -> str:
     if isinstance(payload, str):
         return _normalize_uuid(payload)
     if isinstance(payload, dict):
-        return _normalize_uuid(payload.get("roomId"))
+        return _normalize_uuid(payload.get("roomId") or payload.get("groupId"))
+    return ""
+
+
+def _extract_message_id(payload: object) -> str:
+    if isinstance(payload, dict):
+        return _normalize_uuid(payload.get("messageId") or payload.get("message_id"))
     return ""
 
 
@@ -511,9 +523,121 @@ async def disconnect(sid: str) -> None:
     logger.info("[Socket.IO] Thiết bị ngắt kết nối: %s", sid)
 
 
+def _mark_memory_message_deleted(
+    room_id: str,
+    message_id: str,
+    deleted_at: object,
+) -> None:
+    history = _room_messages.get(room_id)
+    if not history:
+        return
+    for item in history:
+        if item.get("messageId") == message_id:
+            item["content"] = RECALLED_MESSAGE_PLACEHOLDER
+            item["isDeleted"] = True
+            item["deletedAt"] = deleted_at
+            item["canDelete"] = False
+
+
+def _strip_viewer_specific_fields(message_data: dict[str, Any]) -> dict[str, Any]:
+    """Loại bỏ trường phụ thuộc người xem (canDelete) trước khi phát chung cả phòng."""
+    return {key: value for key, value in message_data.items() if key != "canDelete"}
+
+
+async def broadcast_new_message(room_id: str, message_data: dict[str, Any]) -> None:
+    """[FR-CHAT-01] Đồng bộ phát tin nhắn mới tới mọi client Socket.IO đang ở trong phòng."""
+    cleaned_room_id = _normalize_uuid(room_id)
+    if not cleaned_room_id:
+        return
+    broadcast_payload = _strip_viewer_specific_fields(message_data)
+    _save_message_to_memory(cleaned_room_id, broadcast_payload)
+    try:
+        await sio.emit(
+            "receive_message",
+            broadcast_payload,
+            room=_room_key(cleaned_room_id),
+        )
+    except Exception:
+        logger.exception("Không thể phát tin nhắn mới qua Socket.IO cho phòng %s", cleaned_room_id)
+
+
+async def broadcast_message_deleted(room_id: str, deleted_data: dict[str, Any]) -> None:
+    """[FR-CHAT-04] Thông báo thu hồi tin nhắn theo thời gian thực tới cả phòng."""
+    cleaned_room_id = _normalize_uuid(room_id)
+    if not cleaned_room_id:
+        return
+    message_id = str(deleted_data.get("messageId") or "")
+    if message_id:
+        _mark_memory_message_deleted(
+            cleaned_room_id,
+            message_id,
+            deleted_data.get("deletedAt"),
+        )
+    try:
+        await sio.emit(
+            "message_deleted",
+            deleted_data,
+            room=_room_key(cleaned_room_id),
+        )
+    except Exception:
+        logger.exception("Không thể phát sự kiện xóa tin nhắn cho phòng %s", cleaned_room_id)
+
+
+def _load_socket_history(room_id: str, user_id: str) -> list[dict[str, Any]]:
+    pool = _resolve_db_pool()
+    if pool is None:
+        raise AppError(503, "DATABASE_UNAVAILABLE", "Cơ sở dữ liệu hiện không khả dụng.")
+    return chat_service.list_recent_messages_for_socket(
+        pool,
+        uuid.UUID(room_id),
+        uuid.UUID(user_id),
+        limit=MAX_HISTORY_PER_ROOM,
+    )
+
+
+def _persist_socket_message(
+    room_id: str,
+    user_id: str,
+    content: str,
+    file_url: str | None,
+    counts_as_valid_activity: bool,
+) -> dict[str, Any]:
+    pool = _resolve_db_pool()
+    if pool is None:
+        raise AppError(503, "DATABASE_UNAVAILABLE", "Cơ sở dữ liệu hiện không khả dụng.")
+    return chat_service.send_group_message(
+        pool,
+        SendMessageInput(
+            group_id=uuid.UUID(room_id),
+            sender_id=uuid.UUID(user_id),
+            content=content,
+            file_url=file_url,
+        ),
+        counts_as_valid_activity=counts_as_valid_activity,
+    )
+
+
+def _delete_socket_message(
+    room_id: str,
+    message_id: str,
+    user_id: str,
+) -> dict[str, Any]:
+    pool = _resolve_db_pool()
+    if pool is None:
+        raise AppError(503, "DATABASE_UNAVAILABLE", "Cơ sở dữ liệu hiện không khả dụng.")
+    return chat_service.delete_group_message(
+        pool,
+        DeleteMessageInput(
+            group_id=uuid.UUID(room_id),
+            message_id=uuid.UUID(message_id),
+            actor_id=uuid.UUID(user_id),
+        ),
+    )
+
+
 @sio.on("join_room")
 async def handle_join_room(sid: str, payload: object) -> None:
-    """[SRS/FR-CHAT, OPEN-05] Kiểm tra tư cách thành viên Active trong DB trước khi vào phòng."""
+    """[SRS/FR-CHAT, OPEN-05] Kiểm tra tư cách thành viên Active & tải lịch sử chat từ DB."""
     user_id, full_name = await _get_session_identity(sid)
     if not user_id:
         await sio.emit("chat_error", {"message": "Phiên đăng nhập không hợp lệ."}, to=sid)
@@ -528,11 +652,12 @@ async def handle_join_room(sid: str, payload: object) -> None:
         )
         return
 
-    has_access = await run_in_threadpool(_check_active_group_access, room_id, user_id)
-    if not has_access:
+    try:
+        history = await run_in_threadpool(_load_socket_history, room_id, user_id)
+    except AppError as error:
         await sio.emit(
             "chat_error",
-            {"message": "Bạn không có quyền truy cập phòng học này."},
+            {"errorCode": error.error_code, "message": error.message},
             to=sid,
         )
         return
@@ -544,7 +669,7 @@ async def handle_join_room(sid: str, payload: object) -> None:
 
     await sio.emit(
         "joined_room",
-        {"roomId": room_id, "history": list(_room_messages.get(room_id, []))},
+        {"roomId": room_id, "history": history},
         to=sid,
     )
     await sio.emit(
@@ -562,7 +687,7 @@ async def handle_join_room(sid: str, payload: object) -> None:
 
 @sio.on("send_message")
 async def handle_send_message(sid: str, payload: object) -> None:
-    """[SRS/FR-CHAT, OPEN-05] Kiểm tra tư cách phòng & phát receive_message với danh tính session."""
+    """[SRS/FR-CHAT, BR-12, OPEN-05] Lưu tin nhắn vào PostgreSQL & phát realtime cả phòng."""
     user_id, full_name = await _get_session_identity(sid)
     if not user_id:
         await sio.emit("chat_error", {"message": "Phiên đăng nhập không hợp lệ."}, to=sid)
@@ -574,26 +699,83 @@ async def handle_send_message(sid: str, payload: object) -> None:
         return
 
     room_id = str(message_data["roomId"])
+    content = str(message_data["content"])
+    file_url = (
+        str(message_data["fileUrl"])
+        if message_data.get("fileUrl") is not None
+        else None
+    )
     room_key = _room_key(room_id)
     if room_key not in sio.rooms(sid):
         await sio.emit("chat_error", {"message": "Bạn chưa tham gia phòng học này."}, to=sid)
         return
 
-    has_access = await run_in_threadpool(_check_active_group_access, room_id, user_id)
-    if not has_access:
-        _untrack_sid_from_room(sid, room_id)
-        await sio.leave_room(sid, room_key)
+    is_valid_activity = _should_record_chat_signal(room_id, user_id, content)
+    try:
+        saved_message = await run_in_threadpool(
+            _persist_socket_message,
+            room_id,
+            user_id,
+            content,
+            file_url,
+            is_valid_activity,
+        )
+    except AppError as error:
+        if error.error_code in ("NOT_GROUP_MEMBER", "GROUP_NOT_ACCESSIBLE"):
+            _untrack_sid_from_room(sid, room_id)
+            await sio.leave_room(sid, room_key)
         await sio.emit(
             "chat_error",
-            {"message": "Quyền truy cập phòng học của bạn đã bị thu hồi."},
+            {"errorCode": error.error_code, "message": error.message},
             to=sid,
         )
         return
 
-    _save_message_to_memory(room_id, message_data)
-    if _should_record_chat_signal(room_id, user_id, message_data.get("content")):
-        await run_in_threadpool(_record_chat_message_signal, room_id, user_id)
-    await sio.emit("receive_message", message_data, room=room_key)
+    await broadcast_new_message(room_id, saved_message)
+
+
+@sio.on("delete_message")
+async def handle_delete_message(sid: str, payload: object) -> None:
+    """[BR-11, FR-CHAT-04] Xóa mềm tin nhắn của chính mình trong 15 phút qua Socket.IO."""
+    user_id, _ = await _get_session_identity(sid)
+    if not user_id:
+        await sio.emit("chat_error", {"message": "Phiên đăng nhập không hợp lệ."}, to=sid)
+        return
+
+    room_id = _extract_room_id(payload)
+    message_id = _extract_message_id(payload)
+    if not room_id or not message_id:
+        await sio.emit(
+            "chat_error",
+            {"message": "roomId và messageId phải đúng định dạng UUID."},
+            to=sid,
+        )
+        return
+
+    room_key = _room_key(room_id)
+    if room_key not in sio.rooms(sid):
+        await sio.emit("chat_error", {"message": "Bạn chưa tham gia phòng học này."}, to=sid)
+        return
+
+    try:
+        deleted_data = await run_in_threadpool(
+            _delete_socket_message,
+            room_id,
+            message_id,
+            user_id,
+        )
+    except AppError as error:
+        if error.error_code in ("NOT_GROUP_MEMBER", "GROUP_NOT_ACCESSIBLE"):
+            _untrack_sid_from_room(sid, room_id)
+            await sio.leave_room(sid, room_key)
+        await sio.emit(
+            "chat_error",
+            {"errorCode": error.error_code, "message": error.message},
+            to=sid,
+        )
+        return
+
+    await broadcast_message_deleted(room_id, deleted_data)
 
 
 @sio.on("typing")

@@ -60,12 +60,14 @@ class _InMemoryState:
         self.system_configs: dict[str, str] = {
             "waitlist_hold_hours": "24",
             "max_active_groups_per_student": "10",
+            "message_delete_window_minutes": "15",
         }
         self.departments: dict[UUID, dict[str, object]] = {}
         self.users: dict[UUID, dict[str, object]] = {}
         self.role_assignments: list[dict[str, object]] = []
         self.study_groups: dict[UUID, dict[str, object]] = {}
         self.memberships: list[dict[str, object]] = []
+        self.group_messages: list[dict[str, object]] = []
         self.join_requests: list[dict[str, object]] = []
         self.group_files: dict[UUID, dict[str, object]] = {}
         self.file_download_requests: list[dict[str, object]] = []
@@ -492,6 +494,81 @@ class _FakeConnection:
         if "UPDATE study_groups SET status = %s::group_status" in sql:
             new_status, group_id = args
             self.state.study_groups[group_id]["status"] = new_status
+            return _FakeResult()
+
+        if "SELECT u.user_id, u.full_name, u.avatar_url, gm.group_role::text FROM group_memberships gm" in sql:
+            group_id, user_id = args
+            user = self.state.users.get(user_id)
+            if user is None or user.get("status") != "Active":
+                return _FakeResult([])
+            for mem in self.state.memberships:
+                if mem["group_id"] == group_id and mem["user_id"] == user_id and mem["is_active"]:
+                    return _FakeResult(
+                        [(user_id, user["full_name"], user.get("avatar_url"), mem["group_role"])]
+                    )
+            return _FakeResult([])
+
+        if "FROM group_messages m JOIN users u ON u.user_id = m.sender_id" in sql:
+            window_minutes = int(args[0])
+            group_id = args[1]
+            limit = int(args[-1])
+            now = datetime.now(timezone.utc)
+            matching = [msg for msg in self.state.group_messages if msg["group_id"] == group_id]
+            matching.sort(key=lambda item: (item["created_at"], str(item["message_id"])), reverse=True)
+            rows = []
+            for msg in matching[:limit]:
+                sender = self.state.users.get(msg["sender_id"], {})
+                active_mem = next(
+                    (
+                        m
+                        for m in self.state.memberships
+                        if m["group_id"] == group_id
+                        and m["user_id"] == msg["sender_id"]
+                        and m["is_active"]
+                    ),
+                    None,
+                )
+                within_win = (now - msg["created_at"]) <= timedelta(minutes=window_minutes)
+                rows.append(
+                    (
+                        msg["message_id"],
+                        msg["group_id"],
+                        msg["sender_id"],
+                        sender.get("full_name", "Unknown"),
+                        sender.get("avatar_url"),
+                        active_mem["group_role"] if active_mem else None,
+                        active_mem is not None,
+                        msg["content"],
+                        msg["is_deleted"],
+                        msg["deleted_at"],
+                        msg["created_at"],
+                        within_win,
+                    )
+                )
+            return _FakeResult(rows)
+
+        if "INSERT INTO group_messages" in sql:
+            group_id, sender_id, content = args
+            msg_id = uuid4()
+            created_at = datetime.now(timezone.utc)
+            self.state.group_messages.append(
+                {
+                    "message_id": msg_id,
+                    "group_id": group_id,
+                    "sender_id": sender_id,
+                    "content": content,
+                    "is_deleted": False,
+                    "deleted_at": None,
+                    "created_at": created_at,
+                }
+            )
+            return _FakeResult([(msg_id, created_at)])
+
+        if "UPDATE study_groups SET last_activity_at = NOW()" in sql:
+            group_id = args[0]
+            if group_id in self.state.study_groups:
+                self.state.study_groups[group_id]["last_activity_at"] = datetime.now(timezone.utc)
+                self.state.study_groups[group_id]["inactivity_warned_at"] = None
             return _FakeResult()
 
         raise AssertionError(f"Unexpected SQL in test fake: {sql}")

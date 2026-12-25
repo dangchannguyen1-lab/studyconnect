@@ -29,11 +29,16 @@ Email domains are loaded from the `allowed_email_domains` row in `system_configs
 
 If registration is retried for an email already in `Pending Verification`, the API responds with `409 EMAIL_VERIFICATION_PENDING`; use `/api/auth/resend-otp` to issue another code. The hourly send cap includes the initial registration OTP.
 
-### Storage, Realtime Chat & Student Profile (TV-07)
+### Storage, Realtime Chat, Leadership & Student Profile (TV-07)
 - `POST /api/upload` — `multipart/form-data` với field `file` (chỉ nhận ảnh `jpg/jpeg/png/webp` hoặc tài liệu `pdf/docx`, tối đa 5MB, kiểm tra magic bytes / cấu trúc `.docx` và đổi tên ngẫu nhiên bằng UUID, đẩy lên Cloudinary với timeout 15s).
 - `GET /api/students/profile/{student_id}` — Xem hồ sơ sinh viên từ PostgreSQL (`users` + `student_profiles`, `student_id` dạng UUID; trả đủ `departmentId`, `privacySettings`, `cohortYear`, `studentCode`, `major`, `bio`, `avatarUrl`).
 - `PUT /api/students/profile/{student_id}` — Cập nhật hồ sơ sinh viên trong PostgreSQL (hỗ trợ cả `snake_case` và `camelCase`, bắt lỗi trùng `studentCode` -> `409` và `departmentId` không tồn tại -> `400`).
-- `Socket.IO` (cùng cổng server tại `/socket.io`) — hỗ trợ các sự kiện: `join_room`, `send_message`, `receive_message`, `typing`, `leave_room` (bắt buộc vào phòng mới được gửi/typing, tách tiền tố phòng nội bộ tránh đụng `sid`, giới hạn LRU RAM và chặn URL không phải `http/https`).
+- **Chat nhóm (T-27 — `FR-CHAT`, `BR-11`, `BR-12`, `OPEN-01`, `OPEN-05`):**
+  - `GET /api/study-groups/{group_id}/messages` — Lịch sử chat phòng học từ PostgreSQL (hỗ trợ `limit`, cursor `before` cho scrollback và `after` cho polling fallback; ẩn nội dung tin đã thu hồi; chặn người đã rời nhóm).
+  - `POST /api/study-groups/{group_id}/messages` — Gửi tin nhắn văn bản, lưu vào `group_messages`, cập nhật `study_groups.last_activity_at` (xóa cờ cảnh báo 14 ngày với tương tác hợp lệ chống spam) và phát realtime `receive_message` qua Socket.IO.
+  - `DELETE /api/study-groups/{group_id}/messages/{message_id}` — Xóa mềm (soft-delete) tin nhắn của chính mình trong thời hạn `system_configs.message_delete_window_minutes` (mặc định 15 phút), giữ nội dung gốc trong DB phục vụ kiểm duyệt, ghi `audit_logs` và phát realtime `message_deleted`.
+  - `GET /api/study-groups/{group_id}/messages/{message_id}/moderation-context` — Truy xuất ngữ cảnh tin nhắn bị báo cáo (kèm `originalContent` kể cả tin đã soft-delete) cho `Moderator` (có báo cáo & đúng phạm vi khoa), `DepartmentAdmin` (đúng khoa) và `SchoolAdmin`; ghi `audit_logs`.
+- `Socket.IO` (cùng cổng server tại `/socket.io`, bắt buộc JWT + tài khoản Active) — hỗ trợ các sự kiện: `join_room` (tải lịch sử từ DB), `send_message` (lưu DB & phát `receive_message`), `delete_message` (xóa mềm 15p & phát `message_deleted`), `typing`, `leave_room`, và `room_access_revoked` (thu hồi tức thì khi rời nhóm).
 
 ### Admin Users & Role Scope (T-13, chỉ `SchoolAdmin`)
 Xem chi tiết đặc tả & mẫu JSON tại `docs/api-t13.md`:

@@ -15,6 +15,7 @@ from app.middlewares.error_handler import register_error_handlers
 from app.modules.admin_groups.controller import router as admin_groups_router
 from app.modules.admin_users.routes import router as admin_users_router
 from app.modules.auth.routes import router as auth_router
+from app.modules.chat.routes import router as chat_router
 from app.modules.chat.socket_service import sio
 from app.modules.contributions.routes import router as contributions_router
 from app.modules.group_members.routes import router as group_members_router
@@ -118,6 +119,7 @@ fastapi_app.include_router(storage_router, prefix="/api/upload")
 fastapi_app.include_router(students_router, prefix="/api/students")
 fastapi_app.include_router(study_groups_router, prefix="/api/study-groups")
 fastapi_app.include_router(group_members_router, prefix="/api/study-groups")
+fastapi_app.include_router(chat_router, prefix="/api/study-groups")
 fastapi_app.include_router(contributions_router, prefix="/api/study-groups")
 
 
