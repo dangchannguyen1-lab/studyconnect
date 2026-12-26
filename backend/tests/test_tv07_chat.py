@@ -68,6 +68,7 @@ class _ChatMemoryState:
         self.group_messages: list[dict[str, object]] = []
         self.reports: list[dict[str, object]] = []
         self.audit_logs: list[dict[str, object]] = []
+        self.executed_sql: list[str] = []
 
 
 class _FakeTransaction:
@@ -140,6 +141,7 @@ class _FakeConnection:
 
     def execute(self, query: str, params: object = None) -> _FakeResult:
         sql = " ".join(query.split())
+        self.state.executed_sql.append(sql)
         args = tuple(params) if isinstance(params, (tuple, list)) else ()
         now = self.state.now_fn()
 
@@ -516,6 +518,97 @@ class TestGroupChatT27(unittest.TestCase):
         reloaded = self.client.get(f"/api/study-groups/{self.group_id}/messages").json()["data"]["items"][0]
         self.assertEqual(reloaded["content"], live_both["content"])
         self.assertEqual(set(reloaded.keys()), set(live_both.keys()))
+
+        # Service-level validation: chặn javascript: URL & tổng độ dài sau nối > 2000
+        from app.exceptions import AppError
+
+        with self.assertRaises(AppError) as ctx_xss:
+            chat_service.send_group_message(
+                self.pool,
+                SendMessageInput(self.group_id, self.member_id, "Hi", "javascript:alert(1)"),
+            )
+        self.assertEqual(ctx_xss.exception.error_code, "INVALID_FILE_URL")
+
+        with self.assertRaises(AppError) as ctx_len:
+            chat_service.send_group_message(
+                self.pool,
+                SendMessageInput(
+                    self.group_id,
+                    self.member_id,
+                    "a" * 1990,
+                    "https://example.com/very-long-slide.pdf",
+                ),
+            )
+        self.assertEqual(ctx_len.exception.error_code, "MESSAGE_TOO_LONG")
+
+    def test_lock_modes_no_duplicate_role_query_and_scoped_memory_purge(self) -> None:
+        # 1. send_group_message dùng FOR NO KEY UPDATE trên study_groups (tránh deadlock 40P01)
+        self.state.executed_sql.clear()
+        self._set_actor(self.member_id)
+        send_res = self.client.post(
+            f"/api/study-groups/{self.group_id}/messages",
+            json={"content": "Kiểm tra khóa FOR NO KEY UPDATE"},
+        )
+        self.assertEqual(send_res.status_code, 201)
+        msg_id = send_res.json()["data"]["messageId"]
+        self.assertTrue(
+            any(
+                "FROM study_groups WHERE group_id = %s FOR NO KEY UPDATE" in q
+                for q in self.state.executed_sql
+            )
+        )
+
+        # 2. delete_group_message dùng FOR SHARE trên study_groups
+        self.state.executed_sql.clear()
+        self.assertEqual(
+            self.client.delete(f"/api/study-groups/{self.group_id}/messages/{msg_id}").status_code,
+            200,
+        )
+        self.assertTrue(
+            any(
+                "FROM study_groups WHERE group_id = %s FOR SHARE" in q
+                for q in self.state.executed_sql
+            )
+        )
+
+        # 3. Moderation context chặn DepartmentAdmin tự báo cáo & chỉ query user_role_assignments 1 lần
+        self.state.reports.append(
+            {
+                "report_id": uuid4(),
+                "reporter_id": self.dept_admin_cntt_id,
+                "target_type": "Message",
+                "target_id": UUID(msg_id),
+                "reason": "Tự báo cáo",
+                "status": "New",
+            }
+        )
+        self._set_actor(self.dept_admin_cntt_id, "DepartmentAdmin")
+        res_da_conflict = self.client.get(
+            f"/api/study-groups/{self.group_id}/messages/{msg_id}/moderation-context"
+        )
+        self.assertEqual(res_da_conflict.status_code, 403)
+        self.assertEqual(res_da_conflict.json()["errorCode"], "CONFLICT_OF_INTEREST")
+
+        # Trên request 200 OK (SchoolAdmin), user_role_assignments chỉ được query đúng 1 lần
+        self.state.executed_sql.clear()
+        self._set_actor(self.school_admin_id, "SchoolAdmin")
+        res_sa_ok = self.client.get(
+            f"/api/study-groups/{self.group_id}/messages/{msg_id}/moderation-context"
+        )
+        self.assertEqual(res_sa_ok.status_code, 200)
+        role_queries = [q for q in self.state.executed_sql if "FROM user_role_assignments" in q]
+        self.assertEqual(len(role_queries), 1)
+
+        # 4. purge_message_from_memory không quét toàn bộ phòng khác khi đã chỉ định room_id
+        other_room = str(uuid4())
+        target_msg = str(uuid4())
+        socket_service._save_message_to_memory(
+            other_room,
+            {"messageId": target_msg, "content": "giữ nguyên"},
+        )
+        affected = socket_service.purge_message_from_memory(target_msg, room_id=str(uuid4()))
+        self.assertEqual(affected, [])
+        self.assertEqual(len(socket_service._room_messages[other_room]), 1)
 
     def test_list_messages_pagination_and_probe4_empty_after_preserves_cursor(self) -> None:
         base = datetime.now(timezone.utc) - timedelta(minutes=10)

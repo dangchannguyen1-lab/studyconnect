@@ -174,6 +174,7 @@ class ModerationAuthContext:
     group: GroupInfo
     target: MessageRecord
     actor_id: UUID
+    assignments: tuple[RoleAssignmentRecord, ...] = ()
 
 
 @dataclass(frozen=True)

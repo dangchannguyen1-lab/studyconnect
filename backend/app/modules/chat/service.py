@@ -1,5 +1,6 @@
 from datetime import datetime, timezone
 from typing import Any
+from urllib.parse import urlparse
 from uuid import UUID
 
 from psycopg_pool import ConnectionPool
@@ -47,9 +48,9 @@ def _require_accessible_group(
     connection: Any,
     group_id: UUID,
     *,
-    for_share: bool = False,
+    lock_mode: str | None = None,
 ) -> GroupInfo:
-    group = repository.fetch_group_info(connection, group_id, for_share=for_share)
+    group = repository.fetch_group_info(connection, group_id, lock_mode=lock_mode)
     if group is None:
         raise AppError(404, "GROUP_NOT_FOUND", "Không tìm thấy phòng học.")
     if group.status not in _ACCESSIBLE_GROUP_STATUSES:
@@ -202,23 +203,36 @@ def list_recent_messages_for_socket(
     return list(list_group_messages(pool, payload)["items"])
 
 
+def _validate_safe_file_url(file_url: str | None) -> str | None:
+    if not isinstance(file_url, str) or not file_url.strip():
+        return None
+    cleaned = file_url.strip()
+    parsed = urlparse(cleaned)
+    if parsed.scheme not in {"http", "https"} or not parsed.netloc:
+        raise AppError(400, "INVALID_FILE_URL", "fileUrl phải là đường dẫn http/https hợp lệ.")
+    return cleaned
+
+
 def _normalize_message_content(content: str, file_url: str | None) -> str:
-    """[P1-2] Ghép fileUrl (nếu có) vào content để nhất quán giữa Socket live và DB reload."""
+    """[P1-2] Validate fileUrl và ghép vào content sao cho tổng độ dài <= 2000 ký tự."""
     cleaned = content.strip()
-    if len(cleaned) > MAX_MESSAGE_CONTENT_LENGTH:
+    cleaned_url = _validate_safe_file_url(file_url)
+    if cleaned and cleaned_url:
+        merged = f"{cleaned}\n{cleaned_url}"
+    elif cleaned:
+        merged = cleaned
+    elif cleaned_url:
+        merged = cleaned_url
+    else:
+        raise AppError(400, "EMPTY_MESSAGE", "Nội dung tin nhắn không được để trống.")
+
+    if len(merged) > MAX_MESSAGE_CONTENT_LENGTH:
         raise AppError(
             400,
             "MESSAGE_TOO_LONG",
             f"Nội dung tin nhắn tối đa {MAX_MESSAGE_CONTENT_LENGTH} ký tự.",
         )
-    cleaned_url = file_url.strip() if isinstance(file_url, str) and file_url.strip() else None
-    if cleaned and cleaned_url:
-        return f"{cleaned}\n{cleaned_url}"
-    if cleaned:
-        return cleaned
-    if cleaned_url:
-        return cleaned_url
-    raise AppError(400, "EMPTY_MESSAGE", "Nội dung tin nhắn không được để trống.")
+    return merged
 
 
 def _normalize_for_spam_check(text: str) -> str:
@@ -258,7 +272,8 @@ def send_group_message(
 
     with pool.connection() as connection:
         with connection.transaction():
-            _require_accessible_group(connection, payload.group_id, for_share=True)
+            # Khóa FOR NO KEY UPDATE để tránh lock-upgrade deadlock (40P01) khi UPDATE study_groups
+            _require_accessible_group(connection, payload.group_id, lock_mode="FOR NO KEY UPDATE")
             sender = _require_active_member(
                 connection,
                 payload.group_id,
@@ -321,7 +336,7 @@ def delete_group_message(
     """[BR-11, FR-CHAT-04, OPEN-01] Xóa mềm tin nhắn chính chủ trong 15 phút đầu."""
     with pool.connection() as connection:
         with connection.transaction():
-            _require_accessible_group(connection, payload.group_id, for_share=True)
+            _require_accessible_group(connection, payload.group_id, lock_mode="FOR SHARE")
             _require_active_member(connection, payload.group_id, payload.actor_id, for_share=True)
             window_minutes = repository.get_int_config(
                 connection,
@@ -422,12 +437,35 @@ def _authorize_moderator_reports(
     return [r.report_id for r in non_self_reports]
 
 
+def _authorize_department_admin(
+    reports: list[RelatedReportRecord],
+    context: ModerationAuthContext,
+) -> list[UUID]:
+    if context.target.sender_id == context.actor_id:
+        raise AppError(
+            403,
+            "CONFLICT_OF_INTEREST",
+            "Không thể tự kiểm duyệt ngữ cảnh tin nhắn do chính bạn gửi.",
+        )
+    open_reports = [r for r in reports if r.status in OPEN_MODERATION_REPORT_STATUSES]
+    if open_reports and all(r.reporter_id == context.actor_id for r in open_reports):
+        raise AppError(
+            403,
+            "CONFLICT_OF_INTEREST",
+            "Không thể tự kiểm duyệt báo cáo vi phạm do chính bạn gửi.",
+        )
+    return [r.report_id for r in reports]
+
+
 def _authorize_moderation_viewer(
     connection: Any,
     context: ModerationAuthContext,
 ) -> tuple[str, list[UUID]]:
     """[FR-CHAT-05, OPEN-08, OPEN-09] Kiểm tra thẩm quyền, phạm vi, danh mục & xung đột lợi ích."""
-    assignments = repository.fetch_user_role_assignments(connection, context.actor_id)
+    assignments = list(context.assignments) or repository.fetch_user_role_assignments(
+        connection,
+        context.actor_id,
+    )
     roles = {item.role for item in assignments}
     reports = repository.list_related_reports(
         connection,
@@ -441,13 +479,7 @@ def _authorize_moderation_viewer(
     if "DepartmentAdmin" in roles:
         managed = {item.department_id for item in assignments if item.role == "DepartmentAdmin"}
         if context.group.department_id is not None and context.group.department_id in managed:
-            if context.target.sender_id == context.actor_id:
-                raise AppError(
-                    403,
-                    "CONFLICT_OF_INTEREST",
-                    "Không thể tự kiểm duyệt ngữ cảnh tin nhắn do chính bạn gửi.",
-                )
-            return "DepartmentAdmin", [r.report_id for r in reports]
+            return "DepartmentAdmin", _authorize_department_admin(reports, context)
         if "Moderator" not in roles:
             raise AppError(
                 403,
@@ -457,8 +489,7 @@ def _authorize_moderation_viewer(
 
     if "Moderator" in roles:
         mod_assignments = [item for item in assignments if item.role == "Moderator"]
-        report_ids = _authorize_moderator_reports(mod_assignments, reports, context)
-        return "Moderator", report_ids
+        return "Moderator", _authorize_moderator_reports(mod_assignments, reports, context)
 
     raise AppError(403, "FORBIDDEN", "Bạn không có quyền truy xuất ngữ cảnh kiểm duyệt tin nhắn.")
 
@@ -511,7 +542,12 @@ def _load_moderation_bundle(
 
     actor_role, report_ids = _authorize_moderation_viewer(
         connection,
-        ModerationAuthContext(group=group, target=target, actor_id=payload.actor_id),
+        ModerationAuthContext(
+            group=group,
+            target=target,
+            actor_id=payload.actor_id,
+            assignments=tuple(assignments),
+        ),
     )
     context_records = _fetch_surrounding_messages(
         connection,

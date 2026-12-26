@@ -55,13 +55,16 @@ def get_int_config(connection: Any, config_key: str, default_value: int) -> int:
     return parsed if parsed >= 1 else default_value
 
 
+_ALLOWED_GROUP_LOCK_MODES = frozenset({"FOR SHARE", "FOR NO KEY UPDATE"})
+
+
 def fetch_group_info(
     connection: Any,
     group_id: UUID,
     *,
-    for_share: bool = False,
+    lock_mode: str | None = None,
 ) -> GroupInfo | None:
-    lock_clause = " FOR SHARE" if for_share else ""
+    lock_clause = f" {lock_mode}" if lock_mode in _ALLOWED_GROUP_LOCK_MODES else ""
     row = connection.execute(
         f"""
         SELECT group_id, status::text, department_id

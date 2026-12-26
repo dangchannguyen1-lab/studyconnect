@@ -274,11 +274,10 @@ def purge_message_from_memory(
     cleaned_room_id = _normalize_uuid(room_id) if room_id else ""
     affected_rooms: list[str] = []
     with _state_lock:
-        candidate_rooms = (
-            [cleaned_room_id]
-            if cleaned_room_id and cleaned_room_id in _room_messages
-            else list(_room_messages.keys())
-        )
+        if cleaned_room_id:
+            candidate_rooms = [cleaned_room_id] if cleaned_room_id in _room_messages else []
+        else:
+            candidate_rooms = list(_room_messages.keys())
         for r_id in candidate_rooms:
             history = _room_messages.get(r_id)
             if not history:
