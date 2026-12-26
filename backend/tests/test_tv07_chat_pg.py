@@ -3,7 +3,7 @@ Integration tests chạy SQL thật trên PostgreSQL 16 cho Task T-27 (TV-07).
 Tự động bỏ qua (skip) nếu PostgreSQL không chạy ở môi trường hiện tại;
 khi có DATABASE_URL thật (local PostgreSQL / CI / Reviewer), kiểm chứng đầy đủ
 schema 001_init_schema.sql, make_interval(mins => %s), soft-delete 15 phút (BR-11),
-cập nhật last_activity_at + contribution_metrics (BR-12, BR-15) và kiểm duyệt (FR-CHAT-05).
+cursor pagination (?before=/?after=), PROBE1-PROBE4 và kiểm duyệt (FR-CHAT-05).
 """
 
 from datetime import datetime, timedelta, timezone
@@ -29,7 +29,8 @@ from app.config.db import get_db_pool
 from app.config.env import settings
 from app.main import fastapi_app
 from app.modules.auth.dependencies import get_current_user
-from app.modules.chat.schemas import RECALLED_MESSAGE_PLACEHOLDER
+from app.modules.chat import service as chat_service
+from app.modules.chat.schemas import SendMessageInput
 
 
 def _can_connect_postgres(dsn: str) -> bool:
@@ -86,7 +87,7 @@ class TestGroupChatPostgresIntegration(unittest.TestCase):
                     conn.execute(
                         """
                         DELETE FROM audit_logs
-                        WHERE entity_type = 'group_message'
+                        WHERE entity_type IN ('group_messages', 'group_message')
                           AND entity_id IN (
                               SELECT message_id FROM group_messages WHERE group_id = ANY(%s)
                           )
@@ -146,28 +147,11 @@ class TestGroupChatPostgresIntegration(unittest.TestCase):
             "status": "Active",
         }
 
-    def test_end_to_end_chat_soft_delete_15m_and_moderation_on_postgres(self) -> None:
+    def _seed_group(self, dept_id: UUID, leader_id: UUID, member_id: UUID, status: str = "Active") -> UUID:
         assert self.pool is not None
-        dept_a = self._create_department("CHAT_A", "Khoa CNTT")
-        dept_b = self._create_department("CHAT_B", "Khoa Toán")
-
-        leader_id = self._create_user("chat_leader")
-        member_id = self._create_user("chat_member")
-        mod_a_id = self._create_user("chat_mod_a")
-        admin_b_id = self._create_user("chat_admin_b")
-
         old_warn_time = datetime.now(timezone.utc) - timedelta(days=15)
         with self.pool.connection() as conn:
             with conn.transaction():
-                conn.execute(
-                    """
-                    INSERT INTO user_role_assignments (user_id, role, department_id)
-                    VALUES
-                        (%s, 'Moderator'::system_role_type, %s),
-                        (%s, 'DepartmentAdmin'::system_role_type, %s)
-                    """,
-                    (mod_a_id, dept_a, admin_b_id, dept_b),
-                )
                 group_id = conn.execute(
                     """
                     INSERT INTO study_groups (
@@ -178,15 +162,14 @@ class TestGroupChatPostgresIntegration(unittest.TestCase):
                     )
                     VALUES (
                         'Nhóm Chat PG T-27', 'Mạng máy tính', 'Ôn thi', %s, 'Ôn thi cuối kỳ',
-                        TRUE, 'Public', 10, 5, TRUE, 'Active'::group_status, %s,
+                        TRUE, 'Public', 10, 5, TRUE, %s::group_status, %s,
                         %s, %s
                     )
                     RETURNING group_id
                     """,
-                    (dept_a, leader_id, old_warn_time, old_warn_time),
+                    (dept_id, status, leader_id, old_warn_time, old_warn_time),
                 ).fetchone()[0]
                 self.created_group_ids.append(group_id)
-
                 conn.execute(
                     """
                     INSERT INTO group_memberships (group_id, user_id, group_role, is_active)
@@ -196,39 +179,82 @@ class TestGroupChatPostgresIntegration(unittest.TestCase):
                     """,
                     (group_id, leader_id, group_id, member_id),
                 )
+        return group_id
 
-        # 1. Member gửi tin nhắn -> cập nhật last_activity_at, xóa inactivity_warned_at & tăng metric
+    def test_end_to_end_chat_soft_delete_cursor_and_moderation_on_postgres(self) -> None:
+        assert self.pool is not None
+        dept_a = self._create_department("CHAT_A", "Khoa CNTT")
+        dept_b = self._create_department("CHAT_B", "Khoa Toán")
+
+        leader_id = self._create_user("chat_leader")
+        member_id = self._create_user("chat_member")
+        mod_a_id = self._create_user("chat_mod_a")
+        admin_b_id = self._create_user("chat_admin_b")
+
+        with self.pool.connection() as conn:
+            with conn.transaction():
+                conn.execute(
+                    """
+                    INSERT INTO user_role_assignments (user_id, role, department_id, assigned_category)
+                    VALUES
+                        (%s, 'Moderator'::system_role_type, %s, 'general'),
+                        (%s, 'DepartmentAdmin'::system_role_type, %s, NULL)
+                    """,
+                    (mod_a_id, dept_a, admin_b_id, dept_b),
+                )
+
+        # PROBE1: Phòng Locked -> gửi bị 403 -> mở lại Active gửi đúng câu đó vẫn reset mốc 14 ngày
+        group_id = self._seed_group(dept_a, leader_id, member_id, status="Locked")
         self._set_actor(member_id)
+        self.assertEqual(
+            self.client.post(f"/api/study-groups/{group_id}/messages", json={"content": "Chao ca nhom hom nay"}).status_code,
+            403,
+        )
+        with self.pool.connection() as conn:
+            conn.execute("UPDATE study_groups SET status = 'Active'::group_status WHERE group_id = %s", (group_id,))
+            conn.commit()
+
         send_res = self.client.post(
             f"/api/study-groups/{group_id}/messages",
-            json={"content": "Tin nhắn thực tế trên PostgreSQL 16"},
+            json={"content": "Chao ca nhom hom nay"},
         )
         self.assertEqual(send_res.status_code, 201)
         msg_id = UUID(send_res.json()["data"]["messageId"])
 
         with self.pool.connection() as conn:
             grp_row = conn.execute(
-                "SELECT last_activity_at, inactivity_warned_at FROM study_groups WHERE group_id = %s",
+                "SELECT inactivity_warned_at FROM study_groups WHERE group_id = %s",
                 (group_id,),
             ).fetchone()
-            self.assertGreater(grp_row[0], old_warn_time)
-            self.assertIsNone(grp_row[1])
+            self.assertIsNone(grp_row[0])
 
-            msg_row = conn.execute(
-                "SELECT content, is_deleted FROM group_messages WHERE message_id = %s",
-                (msg_id,),
-            ).fetchone()
-            self.assertEqual(msg_row[0], "Tin nhắn thực tế trên PostgreSQL 16")
-            self.assertFalse(msg_row[1])
-
-        # 2. Xóa mềm trong 15 phút -> giữ nội dung gốc trong DB
-        del_res = self.client.delete(
-            f"/api/study-groups/{group_id}/messages/{msg_id}"
+        # PROBE2: fileUrl ghép vào content nhất quán giữa live & DB reload
+        live_url = chat_service.send_group_message(
+            self.pool,
+            SendMessageInput(group_id, leader_id, "Xem slide nay", "https://example.com/slide.pdf"),
         )
-        self.assertEqual(del_res.status_code, 200)
-        self.assertEqual(del_res.json()["data"]["content"], RECALLED_MESSAGE_PLACEHOLDER)
+        self.assertEqual(live_url["content"], "Xem slide nay\nhttps://example.com/slide.pdf")
 
-        # 3. Tạo tin nhắn quá hạn 20 phút -> bị chặn 409 MESSAGE_DELETE_WINDOW_EXPIRED
+        # Cursor ?before= & ?after= (PROBE4: empty after giữ nguyên latestMessageId)
+        msg2_id = live_url["messageId"]
+        before_res = self.client.get(f"/api/study-groups/{group_id}/messages?before={msg2_id}&limit=10")
+        self.assertEqual([i["messageId"] for i in before_res.json()["data"]["items"]], [str(msg_id)])
+
+        empty_after = self.client.get(f"/api/study-groups/{group_id}/messages?after={msg2_id}")
+        self.assertEqual(empty_after.json()["data"]["items"], [])
+        self.assertEqual(empty_after.json()["data"]["latestMessageId"], msg2_id)
+
+        # P1-1: Xóa mềm trả content=None; khác tác giả -> 403 NOT_MESSAGE_AUTHOR; quá 15p -> 403 MESSAGE_DELETE_WINDOW_EXPIRED
+        self._set_actor(leader_id)
+        not_author = self.client.delete(f"/api/study-groups/{group_id}/messages/{msg_id}")
+        self.assertEqual(not_author.status_code, 403)
+        self.assertEqual(not_author.json()["errorCode"], "NOT_MESSAGE_AUTHOR")
+
+        self._set_actor(member_id)
+        del_res = self.client.delete(f"/api/study-groups/{group_id}/messages/{msg_id}")
+        self.assertEqual(del_res.status_code, 200)
+        self.assertIsNone(del_res.json()["data"]["content"])
+
         with self.pool.connection() as conn:
             old_msg_id = conn.execute(
                 """
@@ -238,40 +264,49 @@ class TestGroupChatPostgresIntegration(unittest.TestCase):
                 """,
                 (group_id, member_id),
             ).fetchone()[0]
-            report_id = conn.execute(
+            rejected_rep_id = conn.execute(
                 """
-                INSERT INTO reports (reporter_id, target_type, target_id, department_id, reason)
-                VALUES (%s, 'Message'::report_target_type, %s, %s, 'Spam / Vi phạm')
+                INSERT INTO reports (reporter_id, target_type, target_id, department_id, reason, status)
+                VALUES (%s, 'Group'::report_target_type, %s, %s, 'Old rejected', 'Rejected'::report_status)
+                RETURNING report_id
+                """,
+                (leader_id, group_id, dept_a),
+            ).fetchone()[0]
+            self.created_report_ids.append(rejected_rep_id)
+            conn.commit()
+
+        expired_res = self.client.delete(f"/api/study-groups/{group_id}/messages/{old_msg_id}")
+        self.assertEqual(expired_res.status_code, 403)
+        self.assertEqual(expired_res.json()["errorCode"], "MESSAGE_DELETE_WINDOW_EXPIRED")
+
+        # PROBE3: Report Group Rejected cũ không cho Moderator xem tin đã xóa mềm
+        self._set_actor(mod_a_id, "Moderator")
+        blocked_mod = self.client.get(f"/api/study-groups/{group_id}/messages/{msg_id}/moderation-context")
+        self.assertEqual(blocked_mod.status_code, 403)
+        self.assertEqual(blocked_mod.json()["errorCode"], "REPORT_REQUIRED_FOR_MODERATION")
+
+        # Mở report mới -> Moderator xem được originalContent
+        with self.pool.connection() as conn:
+            open_rep_id = conn.execute(
+                """
+                INSERT INTO reports (reporter_id, target_type, target_id, department_id, reason, status)
+                VALUES (%s, 'Message'::report_target_type, %s, %s, 'Spam / Vi phạm', 'New'::report_status)
                 RETURNING report_id
                 """,
                 (leader_id, msg_id, dept_a),
             ).fetchone()[0]
-            self.created_report_ids.append(report_id)
+            self.created_report_ids.append(open_rep_id)
             conn.commit()
 
-        expired_res = self.client.delete(
-            f"/api/study-groups/{group_id}/messages/{old_msg_id}"
-        )
-        self.assertEqual(expired_res.status_code, 409)
-        self.assertEqual(expired_res.json()["errorCode"], "MESSAGE_DELETE_WINDOW_EXPIRED")
-
-        # 4. Moderator đúng khoa có report truy xuất được originalContent của tin đã xóa mềm
-        self._set_actor(mod_a_id, "Moderator")
-        mod_res = self.client.get(
-            f"/api/study-groups/{group_id}/messages/{msg_id}/moderation-context"
-        )
+        mod_res = self.client.get(f"/api/study-groups/{group_id}/messages/{msg_id}/moderation-context")
         self.assertEqual(mod_res.status_code, 200)
-        self.assertEqual(
-            mod_res.json()["data"]["targetMessage"]["originalContent"],
-            "Tin nhắn thực tế trên PostgreSQL 16",
-        )
+        self.assertIsNone(mod_res.json()["data"]["targetMessage"]["content"])
+        self.assertEqual(mod_res.json()["data"]["targetMessage"]["originalContent"], "Chao ca nhom hom nay")
 
         # Admin khoa khác bị chặn 403
         self._set_actor(admin_b_id, "DepartmentAdmin")
         self.assertEqual(
-            self.client.get(
-                f"/api/study-groups/{group_id}/messages/{msg_id}/moderation-context"
-            ).status_code,
+            self.client.get(f"/api/study-groups/{group_id}/messages/{msg_id}/moderation-context").status_code,
             403,
         )
 

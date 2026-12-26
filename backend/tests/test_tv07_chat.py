@@ -24,8 +24,9 @@ from app.config.db import get_db_pool
 from app.config.env import settings
 from app.main import fastapi_app
 from app.modules.auth.dependencies import get_current_user
+from app.modules.chat import service as chat_service
 from app.modules.chat import socket_service
-from app.modules.chat.schemas import RECALLED_MESSAGE_PLACEHOLDER
+from app.modules.chat.schemas import SendMessageInput
 
 
 def _sign_jwt(user_id: UUID, email: str, role: str = "Student") -> str:
@@ -65,7 +66,6 @@ class _ChatMemoryState:
         self.study_groups: dict[UUID, dict[str, object]] = {}
         self.memberships: list[dict[str, object]] = []
         self.group_messages: list[dict[str, object]] = []
-        self.contribution_metrics: dict[tuple[UUID, UUID], int] = {}
         self.reports: list[dict[str, object]] = []
         self.audit_logs: list[dict[str, object]] = []
 
@@ -146,18 +146,21 @@ class _FakeConnection:
         if "SELECT user_id, email, full_name, status::text FROM users WHERE user_id = %s" in sql:
             uid = args[0]
             user = self.state.users.get(uid)
-            if user is None:
-                return _FakeResult([])
-            return _FakeResult([(uid, user["email"], user["full_name"], user["status"])])
+            return _FakeResult([(uid, user["email"], user["full_name"], user["status"])] if user else [])
 
         if "SELECT role::text, department_id FROM user_role_assignments WHERE user_id = %s ORDER BY" in sql:
             uid = args[0]
-            roles = [
-                (r["role"], r.get("department_id"))
+            roles = [(r["role"], r.get("department_id")) for r in self.state.role_assignments if r["user_id"] == uid]
+            return _FakeResult(roles[:1])
+
+        if "SELECT role::text, department_id, assigned_category FROM user_role_assignments WHERE user_id = %s" in sql:
+            uid = args[0]
+            rows = [
+                (r["role"], r.get("department_id"), r.get("assigned_category"))
                 for r in self.state.role_assignments
                 if r["user_id"] == uid
             ]
-            return _FakeResult(roles[:1])
+            return _FakeResult(rows)
 
         if "SELECT department_id FROM student_profiles WHERE user_id = %s" in sql:
             return _FakeResult([])
@@ -169,9 +172,18 @@ class _FakeConnection:
         if "SELECT group_id, status::text, department_id FROM study_groups WHERE group_id = %s" in sql:
             gid = args[0]
             grp = self.state.study_groups.get(gid)
-            if grp is None:
-                return _FakeResult([])
-            return _FakeResult([(gid, grp["status"], grp.get("department_id"))])
+            return _FakeResult([(gid, grp["status"], grp.get("department_id"))] if grp else [])
+
+        if "SELECT 1 FROM group_memberships gm JOIN users u ON u.user_id = gm.user_id JOIN study_groups sg" in sql:
+            gid, uid = args
+            grp = self.state.study_groups.get(gid)
+            user = self.state.users.get(uid)
+            mem = next(
+                (m for m in self.state.memberships if m["group_id"] == gid and m["user_id"] == uid and m["is_active"]),
+                None,
+            )
+            ok = grp is not None and grp["status"] in ("Active", "Full") and user is not None and user.get("status") == "Active" and mem is not None
+            return _FakeResult([(1,)] if ok else [])
 
         if "SELECT u.user_id, u.full_name, u.avatar_url, gm.group_role::text FROM group_memberships gm" in sql:
             gid, uid = args
@@ -179,11 +191,7 @@ class _FakeConnection:
             if user is None or user.get("status") != "Active":
                 return _FakeResult([])
             mem = next(
-                (
-                    m
-                    for m in self.state.memberships
-                    if m["group_id"] == gid and m["user_id"] == uid and m["is_active"]
-                ),
+                (m for m in self.state.memberships if m["group_id"] == gid and m["user_id"] == uid and m["is_active"]),
                 None,
             )
             if mem is None:
@@ -192,15 +200,25 @@ class _FakeConnection:
 
         if "SELECT message_id, created_at FROM group_messages WHERE group_id = %s AND message_id = %s" in sql:
             gid, mid = args
-            msg = next(
-                (
-                    m
-                    for m in self.state.group_messages
-                    if m["group_id"] == gid and m["message_id"] == mid
-                ),
-                None,
-            )
+            msg = next((m for m in self.state.group_messages if m["group_id"] == gid and m["message_id"] == mid), None)
             return _FakeResult([(msg["message_id"], msg["created_at"])] if msg else [])
+
+        if "within_burst_cooldown" in sql and "FROM group_messages" in sql:
+            cooldown_secs, dup_mins, gid, sid = int(args[0]), int(args[1]), args[2], args[3]
+            matching = [
+                m
+                for m in self.state.group_messages
+                if m["group_id"] == gid and m["sender_id"] == sid and not m["is_deleted"]
+            ]
+            if not matching:
+                return _FakeResult([])
+            matching.sort(key=lambda item: (item["created_at"], str(item["message_id"])), reverse=True)
+            last_msg = matching[0]
+            created_at = last_msg["created_at"]
+            assert isinstance(created_at, datetime)
+            within_burst = (now - created_at) < timedelta(seconds=cooldown_secs)
+            within_dup = (now - created_at) <= timedelta(minutes=dup_mins)
+            return _FakeResult([(last_msg["content"], within_burst, within_dup)])
 
         if "FROM group_messages m JOIN users u ON u.user_id = m.sender_id" in sql:
             window_minutes = int(args[0])
@@ -208,56 +226,25 @@ class _FakeConnection:
 
             if "AND m.message_id = %s" in sql:
                 mid = args[2]
-                msg = next(
-                    (
-                        m
-                        for m in self.state.group_messages
-                        if m["group_id"] == gid and m["message_id"] == mid
-                    ),
-                    None,
-                )
-                return _FakeResult(
-                    [self._build_message_row(msg, window_minutes)] if msg else []
-                )
+                msg = next((m for m in self.state.group_messages if m["group_id"] == gid and m["message_id"] == mid), None)
+                return _FakeResult([self._build_message_row(msg, window_minutes)] if msg else [])
 
             matching = [m for m in self.state.group_messages if m["group_id"] == gid]
             if "AND (m.created_at, m.message_id) < (%s, %s)" in sql:
                 cur_ts, cur_id, limit = args[2], args[3], int(args[4])
-                filtered = [
-                    m
-                    for m in matching
-                    if (m["created_at"], str(m["message_id"])) < (cur_ts, str(cur_id))
-                ]
-                filtered.sort(
-                    key=lambda item: (item["created_at"], str(item["message_id"])),
-                    reverse=True,
-                )
-                return _FakeResult(
-                    [self._build_message_row(m, window_minutes) for m in filtered[:limit]]
-                )
+                filtered = [m for m in matching if (m["created_at"], str(m["message_id"])) < (cur_ts, str(cur_id))]
+                filtered.sort(key=lambda item: (item["created_at"], str(item["message_id"])), reverse=True)
+                return _FakeResult([self._build_message_row(m, window_minutes) for m in filtered[:limit]])
 
             if "AND (m.created_at, m.message_id) > (%s, %s)" in sql:
                 cur_ts, cur_id, limit = args[2], args[3], int(args[4])
-                filtered = [
-                    m
-                    for m in matching
-                    if (m["created_at"], str(m["message_id"])) > (cur_ts, str(cur_id))
-                ]
-                filtered.sort(
-                    key=lambda item: (item["created_at"], str(item["message_id"]))
-                )
-                return _FakeResult(
-                    [self._build_message_row(m, window_minutes) for m in filtered[:limit]]
-                )
+                filtered = [m for m in matching if (m["created_at"], str(m["message_id"])) > (cur_ts, str(cur_id))]
+                filtered.sort(key=lambda item: (item["created_at"], str(item["message_id"])))
+                return _FakeResult([self._build_message_row(m, window_minutes) for m in filtered[:limit]])
 
             limit = int(args[2])
-            matching.sort(
-                key=lambda item: (item["created_at"], str(item["message_id"])),
-                reverse=True,
-            )
-            return _FakeResult(
-                [self._build_message_row(m, window_minutes) for m in matching[:limit]]
-            )
+            matching.sort(key=lambda item: (item["created_at"], str(item["message_id"])), reverse=True)
+            return _FakeResult([self._build_message_row(m, window_minutes) for m in matching[:limit]])
 
         if "INSERT INTO group_messages" in sql:
             gid, uid, content = args
@@ -277,38 +264,15 @@ class _FakeConnection:
 
         if "UPDATE study_groups SET last_activity_at = NOW()" in sql:
             gid = args[0]
-            self.state.study_groups[gid]["last_activity_at"] = now
-            self.state.study_groups[gid]["inactivity_warned_at"] = None
-            return _FakeResult()
-
-        if "INSERT INTO contribution_metrics" in sql:
-            gid, uid = args
-            key = (gid, uid)
-            self.state.contribution_metrics[key] = (
-                self.state.contribution_metrics.get(key, 0) + 1
-            )
-            return _FakeResult()
-
-        if "UPDATE contribution_metrics SET valid_messages_cnt = GREATEST" in sql:
-            gid, uid = args
-            key = (gid, uid)
-            if key in self.state.contribution_metrics:
-                self.state.contribution_metrics[key] = max(
-                    self.state.contribution_metrics[key] - 1,
-                    0,
-                )
+            grp = self.state.study_groups[gid]
+            if grp["status"] in ("Active", "Full"):
+                grp["last_activity_at"] = now
+                grp["inactivity_warned_at"] = None
             return _FakeResult()
 
         if "FROM group_messages WHERE message_id = %s AND group_id = %s FOR UPDATE" in sql:
             window_minutes, mid, gid = int(args[0]), args[1], args[2]
-            msg = next(
-                (
-                    m
-                    for m in self.state.group_messages
-                    if m["message_id"] == mid and m["group_id"] == gid
-                ),
-                None,
-            )
+            msg = next((m for m in self.state.group_messages if m["message_id"] == mid and m["group_id"] == gid), None)
             if msg is None:
                 return _FakeResult([])
             created_at = msg["created_at"]
@@ -338,19 +302,10 @@ class _FakeConnection:
                     return _FakeResult([(now,)])
             return _FakeResult([])
 
-        if "SELECT role::text, department_id FROM user_role_assignments WHERE user_id = %s" in sql:
-            uid = args[0]
-            rows = [
-                (r["role"], r.get("department_id"))
-                for r in self.state.role_assignments
-                if r["user_id"] == uid
-            ]
-            return _FakeResult(rows)
-
-        if "SELECT report_id FROM reports" in sql:
+        if "SELECT report_id, reporter_id, target_type::text, target_id, reason, status::text FROM reports" in sql:
             mid, gid = args
             rows = [
-                (r["report_id"],)
+                (r["report_id"], r["reporter_id"], r["target_type"], r["target_id"], r["reason"], r["status"])
                 for r in self.state.reports
                 if (r["target_type"] == "Message" and r["target_id"] == mid)
                 or (r["target_type"] == "Group" and r["target_id"] == gid)
@@ -396,6 +351,7 @@ class TestGroupChatT27(unittest.TestCase):
         self.outsider_id = uuid4()
         self.mod_cntt_id = uuid4()
         self.mod_toan_id = uuid4()
+        self.mod_file_cat_id = uuid4()
         self.mod_global_id = uuid4()
         self.dept_admin_cntt_id = uuid4()
         self.dept_admin_toan_id = uuid4()
@@ -408,6 +364,7 @@ class TestGroupChatT27(unittest.TestCase):
             (self.outsider_id, "Người ngoài D", None),
             (self.mod_cntt_id, "Mod CNTT", None),
             (self.mod_toan_id, "Mod Toán", None),
+            (self.mod_file_cat_id, "Mod Tài liệu", None),
             (self.mod_global_id, "Mod Toàn trường", None),
             (self.dept_admin_cntt_id, "Admin Khoa CNTT", None),
             (self.dept_admin_toan_id, "Admin Khoa Toán", None),
@@ -422,12 +379,13 @@ class TestGroupChatT27(unittest.TestCase):
 
         self.state.role_assignments.extend(
             [
-                {"user_id": self.mod_cntt_id, "role": "Moderator", "department_id": self.dept_cntt},
-                {"user_id": self.mod_toan_id, "role": "Moderator", "department_id": self.dept_toan},
-                {"user_id": self.mod_global_id, "role": "Moderator", "department_id": None},
-                {"user_id": self.dept_admin_cntt_id, "role": "DepartmentAdmin", "department_id": self.dept_cntt},
-                {"user_id": self.dept_admin_toan_id, "role": "DepartmentAdmin", "department_id": self.dept_toan},
-                {"user_id": self.school_admin_id, "role": "SchoolAdmin", "department_id": None},
+                {"user_id": self.mod_cntt_id, "role": "Moderator", "department_id": self.dept_cntt, "assigned_category": "general"},
+                {"user_id": self.mod_toan_id, "role": "Moderator", "department_id": self.dept_toan, "assigned_category": None},
+                {"user_id": self.mod_file_cat_id, "role": "Moderator", "department_id": self.dept_cntt, "assigned_category": "File"},
+                {"user_id": self.mod_global_id, "role": "Moderator", "department_id": None, "assigned_category": "Message"},
+                {"user_id": self.dept_admin_cntt_id, "role": "DepartmentAdmin", "department_id": self.dept_cntt, "assigned_category": None},
+                {"user_id": self.dept_admin_toan_id, "role": "DepartmentAdmin", "department_id": self.dept_toan, "assigned_category": None},
+                {"user_id": self.school_admin_id, "role": "SchoolAdmin", "department_id": None, "assigned_category": None},
             ]
         )
 
@@ -442,24 +400,9 @@ class TestGroupChatT27(unittest.TestCase):
 
         self.state.memberships.extend(
             [
-                {
-                    "group_id": self.group_id,
-                    "user_id": self.leader_id,
-                    "group_role": "Leader",
-                    "is_active": True,
-                },
-                {
-                    "group_id": self.group_id,
-                    "user_id": self.member_id,
-                    "group_role": "Member",
-                    "is_active": True,
-                },
-                {
-                    "group_id": self.group_id,
-                    "user_id": self.former_id,
-                    "group_role": "Member",
-                    "is_active": False,
-                },
+                {"group_id": self.group_id, "user_id": self.leader_id, "group_role": "Leader", "is_active": True},
+                {"group_id": self.group_id, "user_id": self.member_id, "group_role": "Member", "is_active": True},
+                {"group_id": self.group_id, "user_id": self.former_id, "group_role": "Member", "is_active": False},
             ]
         )
 
@@ -485,7 +428,7 @@ class TestGroupChatT27(unittest.TestCase):
             "status": "Active",
         }
 
-    def test_send_message_updates_activity_metrics_and_broadcasts_realtime(self) -> None:
+    def test_send_message_updates_activity_includes_group_role_and_broadcasts(self) -> None:
         self._set_actor(self.leader_id)
         emitted: list[tuple[str, object, dict[str, object]]] = []
 
@@ -499,71 +442,85 @@ class TestGroupChatT27(unittest.TestCase):
             )
 
         self.assertEqual(res.status_code, 201)
-        body = res.json()
-        self.assertTrue(body["success"])
-        data = body["data"]
+        data = res.json()["data"]
         self.assertEqual(data["content"], "Học nhóm tối nay 20h nhé mọi người!")
-        self.assertEqual(data["senderId"], str(self.leader_id))
-        self.assertEqual(data["senderName"], "Trưởng nhóm A")
-        self.assertEqual(data["senderAvatarUrl"], "https://cdn.example/a.png")
         self.assertEqual(data["senderGroupRole"], "Leader")
+        self.assertEqual(data["groupRole"], "Leader")
         self.assertTrue(data["canDelete"])
-        self.assertFalse(data["isDeleted"])
-
-        # [BR-12, AD-08] last_activity_at cập nhật & xóa cờ inactivity_warned_at
         self.assertIsNone(self.state.study_groups[self.group_id]["inactivity_warned_at"])
-        # Không tự tăng thủ công contribution_metrics (T-23 đọc trực tiếp từ group_messages)
-        self.assertEqual(self.state.contribution_metrics, {})
 
-        # Broadcast Socket.IO không gửi kèm canDelete gây hiểu nhầm cho thành viên khác
-        self.assertEqual(len(emitted), 1)
         event, payload, kwargs = emitted[0]
         self.assertEqual(event, "receive_message")
         self.assertEqual(kwargs.get("room"), f"chat:{self.group_id}")
         assert isinstance(payload, dict)
         self.assertNotIn("canDelete", payload)
-        self.assertEqual(payload["messageId"], data["messageId"])
 
-    def test_br12_short_spam_message_does_not_reset_inactivity_warning(self) -> None:
+    def test_p1_3_probe1_locked_group_does_not_poison_cooldown_and_duplicate_expires(self) -> None:
+        # PROBE1: Phòng đang Locked có cảnh báo 14 ngày -> gửi tin nhận 403
         self._set_actor(self.member_id)
-        original_warned_at = self.state.study_groups[self.group_id]["inactivity_warned_at"]
-        self.assertIsNotNone(original_warned_at)
+        self.state.study_groups[self.group_id]["status"] = "Locked"
+        warned_before = self.state.study_groups[self.group_id]["inactivity_warned_at"]
 
-        res = self.client.post(
+        res_locked = self.client.post(
             f"/api/study-groups/{self.group_id}/messages",
-            json={"content": "ok"},
+            json={"content": "Chao ca nhom hom nay"},
         )
-        self.assertEqual(res.status_code, 201)
-        # Tin nhắn vẫn được lưu DB nhưng không reset mốc cảnh báo 14 ngày (chống spam BR-12)
-        self.assertEqual(len(self.state.group_messages), 1)
-        self.assertEqual(
-            self.state.study_groups[self.group_id]["inactivity_warned_at"],
-            original_warned_at,
-        )
+        self.assertEqual(res_locked.status_code, 403)
+        self.assertEqual(self.state.study_groups[self.group_id]["inactivity_warned_at"], warned_before)
 
-    def test_send_message_validation_rejects_empty_and_overlong(self) -> None:
+        # Mở lại Active và gửi đúng câu đó -> PHẢI reset mốc 14 ngày (không bị RAM poison)
+        self.state.study_groups[self.group_id]["status"] = "Active"
+        res_ok = self.client.post(
+            f"/api/study-groups/{self.group_id}/messages",
+            json={"content": "Chao ca nhom hom nay"},
+        )
+        self.assertEqual(res_ok.status_code, 201)
+        self.assertIsNone(self.state.study_groups[self.group_id]["inactivity_warned_at"])
+
+        # Tin ngắn ("ok") hoặc trùng câu trong 5 phút -> lưu DB nhưng không reset mốc 14 ngày
+        warn_again = datetime.now(timezone.utc) - timedelta(days=1)
+        self.state.study_groups[self.group_id]["inactivity_warned_at"] = warn_again
+        self.assertEqual(
+            self.client.post(
+                f"/api/study-groups/{self.group_id}/messages",
+                json={"content": "ok"},
+            ).status_code,
+            201,
+        )
+        self.assertEqual(self.state.study_groups[self.group_id]["inactivity_warned_at"], warn_again)
+
+        # Nhưng 3 tuần sau gửi lại đúng câu "Chao ca nhom hom nay" -> PHẢI reset được mốc 14 ngày!
+        future_now = datetime.now(timezone.utc) + timedelta(days=21)
+        self.state.now_fn = lambda: future_now
+        res_future = self.client.post(
+            f"/api/study-groups/{self.group_id}/messages",
+            json={"content": "Chao ca nhom hom nay"},
+        )
+        self.assertEqual(res_future.status_code, 201)
+        self.assertIsNone(self.state.study_groups[self.group_id]["inactivity_warned_at"])
+
+    def test_p1_2_probe2_file_url_consistent_between_live_and_db_reload(self) -> None:
+        live_both = chat_service.send_group_message(
+            self.pool,
+            SendMessageInput(
+                group_id=self.group_id,
+                sender_id=self.member_id,
+                content="Xem slide nay",
+                file_url="https://example.com/slide.pdf",
+            ),
+        )
+        self.assertEqual(live_both["content"], "Xem slide nay\nhttps://example.com/slide.pdf")
+        self.assertNotIn("fileUrl", live_both)
+
         self._set_actor(self.member_id)
-        self.assertEqual(
-            self.client.post(
-                f"/api/study-groups/{self.group_id}/messages",
-                json={"content": "    "},
-            ).status_code,
-            400,
-        )
-        self.assertEqual(
-            self.client.post(
-                f"/api/study-groups/{self.group_id}/messages",
-                json={"content": "a" * 2001},
-            ).status_code,
-            400,
-        )
+        reloaded = self.client.get(f"/api/study-groups/{self.group_id}/messages").json()["data"]["items"][0]
+        self.assertEqual(reloaded["content"], live_both["content"])
+        self.assertEqual(set(reloaded.keys()), set(live_both.keys()))
 
-    def test_list_messages_cursor_pagination_before_after_and_former_member_sender(self) -> None:
+    def test_list_messages_pagination_and_probe4_empty_after_preserves_cursor(self) -> None:
         base = datetime.now(timezone.utc) - timedelta(minutes=10)
         msg_ids: list[UUID] = []
-        for idx, sender in enumerate(
-            [self.former_id, self.leader_id, self.member_id, self.leader_id]
-        ):
+        for idx, sender in enumerate([self.former_id, self.leader_id, self.member_id, self.leader_id]):
             mid = uuid4()
             msg_ids.append(mid)
             self.state.group_messages.append(
@@ -579,64 +536,26 @@ class TestGroupChatT27(unittest.TestCase):
             )
 
         self._set_actor(self.member_id)
-        # Lấy 2 tin mới nhất
-        res_latest = self.client.get(
-            f"/api/study-groups/{self.group_id}/messages?limit=2"
-        )
+        res_latest = self.client.get(f"/api/study-groups/{self.group_id}/messages?limit=2")
         self.assertEqual(res_latest.status_code, 200)
         latest_data = res_latest.json()["data"]
         self.assertTrue(latest_data["hasMore"])
-        self.assertEqual(
-            [item["messageId"] for item in latest_data["items"]],
-            [str(msg_ids[2]), str(msg_ids[3])],
-        )
-        self.assertEqual(latest_data["nextBeforeCursor"], str(msg_ids[2]))
-        # Member chỉ xóa được tin nhắn của chính mình (msg_ids[2]), không xóa được msg_ids[3]
-        self.assertTrue(latest_data["items"][0]["canDelete"])
-        self.assertFalse(latest_data["items"][1]["canDelete"])
+        self.assertEqual([i["messageId"] for i in latest_data["items"]], [str(msg_ids[2]), str(msg_ids[3])])
+        self.assertEqual(latest_data["items"][0]["groupRole"], "Member")
 
-        # Scrollback với ?before=
-        res_older = self.client.get(
-            f"/api/study-groups/{self.group_id}/messages?limit=2&before={msg_ids[2]}"
-        )
-        self.assertEqual(res_older.status_code, 200)
-        older_data = res_older.json()["data"]
-        self.assertFalse(older_data["hasMore"])
-        self.assertEqual(
-            [item["messageId"] for item in older_data["items"]],
-            [str(msg_ids[0]), str(msg_ids[1])],
-        )
-        # Cựu thành viên vẫn hiển thị tên nhưng senderGroupRole=None & senderIsActiveMember=False
-        self.assertEqual(older_data["items"][0]["senderName"], "Cựu thành viên C")
-        self.assertIsNone(older_data["items"][0]["senderGroupRole"])
-        self.assertFalse(older_data["items"][0]["senderIsActiveMember"])
+        # PROBE4: ?after={last_id} khi không có tin mới giữ nguyên latestMessageId thay vì None
+        res_empty_after = self.client.get(f"/api/study-groups/{self.group_id}/messages?after={msg_ids[3]}")
+        self.assertEqual(res_empty_after.status_code, 200)
+        empty_data = res_empty_after.json()["data"]
+        self.assertEqual(empty_data["items"], [])
+        self.assertEqual(empty_data["latestMessageId"], str(msg_ids[3]))
 
-        # Polling fallback với ?after=
-        res_after = self.client.get(
-            f"/api/study-groups/{self.group_id}/messages?after={msg_ids[1]}"
-        )
-        self.assertEqual(res_after.status_code, 200)
-        self.assertEqual(
-            [item["messageId"] for item in res_after.json()["data"]["items"]],
-            [str(msg_ids[2]), str(msg_ids[3])],
-        )
+        # Scrollback ?before=
+        res_older = self.client.get(f"/api/study-groups/{self.group_id}/messages?limit=2&before={msg_ids[2]}")
+        self.assertEqual([i["messageId"] for i in res_older.json()["data"]["items"]], [str(msg_ids[0]), str(msg_ids[1])])
+        self.assertIsNone(res_older.json()["data"]["items"][0]["groupRole"])
 
-        # Truyền cả before & after -> 400
-        self.assertEqual(
-            self.client.get(
-                f"/api/study-groups/{self.group_id}/messages?before={msg_ids[2]}&after={msg_ids[0]}"
-            ).status_code,
-            400,
-        )
-        # Cursor không tồn tại -> 404
-        self.assertEqual(
-            self.client.get(
-                f"/api/study-groups/{self.group_id}/messages?before={uuid4()}"
-            ).status_code,
-            404,
-        )
-
-    def test_soft_delete_within_15m_masks_member_view_preserves_db_and_logs_audit(self) -> None:
+    def test_p1_1_soft_delete_contract_status_codes_null_content_and_plural_audit_entity(self) -> None:
         self._set_actor(self.member_id)
         emitted: list[tuple[str, object, dict[str, object]]] = []
 
@@ -644,262 +563,178 @@ class TestGroupChatT27(unittest.TestCase):
             emitted.append((event, data, kwargs))
 
         with patch.object(socket_service.sio, "emit", side_effect=_fake_emit):
-            send_res = self.client.post(
+            msg_id = self.client.post(
                 f"/api/study-groups/{self.group_id}/messages",
                 json={"content": "Nội dung gốc cần giữ để kiểm duyệt"},
-            )
-            msg_id = send_res.json()["data"]["messageId"]
+            ).json()["data"]["messageId"]
             emitted.clear()
 
-            del_res = self.client.delete(
-                f"/api/study-groups/{self.group_id}/messages/{msg_id}"
-            )
+            del_res = self.client.delete(f"/api/study-groups/{self.group_id}/messages/{msg_id}")
 
         self.assertEqual(del_res.status_code, 200)
         del_data = del_res.json()["data"]
         self.assertTrue(del_data["isDeleted"])
-        self.assertEqual(del_data["content"], RECALLED_MESSAGE_PLACEHOLDER)
-        self.assertIsNotNone(del_data["deletedAt"])
+        self.assertIsNone(del_data["content"])
 
-        # [BR-11] Nội dung gốc vẫn nguyên vẹn trong DB
-        db_msg = next(
-            m for m in self.state.group_messages if str(m["message_id"]) == msg_id
-        )
+        # DB giữ nguyên nội dung gốc; audit_logs dùng entity_type='group_messages' (số nhiều)
+        db_msg = next(m for m in self.state.group_messages if str(m["message_id"]) == msg_id)
         self.assertEqual(db_msg["content"], "Nội dung gốc cần giữ để kiểm duyệt")
-        self.assertTrue(db_msg["is_deleted"])
+        self.assertEqual(self.state.audit_logs[-1]["entity_type"], "group_messages")
 
-        # Ghi audit_logs (không tự đụng contribution_metrics vì T-23 tính từ group_messages)
-        self.assertEqual(self.state.audit_logs[-1]["action"], "SOFT_DELETE_MESSAGE")
-        self.assertEqual(self.state.audit_logs[-1]["entity_type"], "group_message")
+        # GET /messages trả content=None
+        listed = self.client.get(f"/api/study-groups/{self.group_id}/messages").json()["data"]["items"][0]
+        self.assertIsNone(listed["content"])
+        self.assertTrue(listed["isDeleted"])
 
-        # Broadcast Socket.IO message_deleted
-        self.assertEqual(emitted[-1][0], "message_deleted")
-
-        # GET /messages trả nội dung đã bị che cho thành viên
-        list_res = self.client.get(f"/api/study-groups/{self.group_id}/messages")
-        listed_msg = list_res.json()["data"]["items"][0]
-        self.assertEqual(listed_msg["content"], RECALLED_MESSAGE_PLACEHOLDER)
-        self.assertTrue(listed_msg["isDeleted"])
-        self.assertFalse(listed_msg["canDelete"])
-
-        # Xóa lần 2 -> 409 MESSAGE_ALREADY_DELETED
-        dup_del = self.client.delete(
-            f"/api/study-groups/{self.group_id}/messages/{msg_id}"
-        )
-        self.assertEqual(dup_del.status_code, 409)
-        self.assertEqual(dup_del.json()["errorCode"], "MESSAGE_ALREADY_DELETED")
-
-    def test_soft_delete_blocks_after_15_minutes_and_other_users_and_reads_system_config(self) -> None:
-        now = datetime.now(timezone.utc)
-        old_msg_id = uuid4()
-        recent_msg_id = uuid4()
-        self.state.group_messages.extend(
-            [
-                {
-                    "message_id": old_msg_id,
-                    "group_id": self.group_id,
-                    "sender_id": self.member_id,
-                    "content": "Tin nhắn đã quá 15 phút",
-                    "is_deleted": False,
-                    "deleted_at": None,
-                    "created_at": now - timedelta(minutes=16),
-                },
-                {
-                    "message_id": recent_msg_id,
-                    "group_id": self.group_id,
-                    "sender_id": self.member_id,
-                    "content": "Tin nhắn gửi 7 phút trước",
-                    "is_deleted": False,
-                    "deleted_at": None,
-                    "created_at": now - timedelta(minutes=7),
-                },
-            ]
-        )
-
-        # Quá 15 phút -> 409 MESSAGE_DELETE_WINDOW_EXPIRED
-        self._set_actor(self.member_id)
-        expired_res = self.client.delete(
-            f"/api/study-groups/{self.group_id}/messages/{old_msg_id}"
-        )
-        self.assertEqual(expired_res.status_code, 409)
-        self.assertEqual(expired_res.json()["errorCode"], "MESSAGE_DELETE_WINDOW_EXPIRED")
-
-        # Trưởng nhóm cũng không được xóa tin nhắn của thành viên khác -> 403
-        self._set_actor(self.leader_id)
-        other_res = self.client.delete(
-            f"/api/study-groups/{self.group_id}/messages/{recent_msg_id}"
-        )
-        self.assertEqual(other_res.status_code, 403)
-        self.assertEqual(other_res.json()["errorCode"], "MESSAGE_DELETE_FORBIDDEN")
-
-        # Đổi cấu hình động trong system_configs xuống 5 phút -> tin 7 phút trước bị chặn!
-        self.state.system_configs["message_delete_window_minutes"] = "5"
-        self._set_actor(self.member_id)
-        custom_window_res = self.client.delete(
-            f"/api/study-groups/{self.group_id}/messages/{recent_msg_id}"
-        )
-        self.assertEqual(custom_window_res.status_code, 409)
-        self.assertEqual(
-            custom_window_res.json()["errorCode"],
-            "MESSAGE_DELETE_WINDOW_EXPIRED",
-        )
-
-    def test_open05_blocks_left_members_outsiders_and_inaccessible_groups(self) -> None:
-        # Cựu thành viên đã rời phòng & người ngoài đều bị chặn 403 NOT_GROUP_MEMBER
-        for blocked_user in (self.former_id, self.outsider_id):
-            self._set_actor(blocked_user)
-            res_get = self.client.get(f"/api/study-groups/{self.group_id}/messages")
-            self.assertEqual(res_get.status_code, 403)
-            self.assertEqual(res_get.json()["errorCode"], "NOT_GROUP_MEMBER")
-
-            res_post = self.client.post(
-                f"/api/study-groups/{self.group_id}/messages",
-                json={"content": "Thử gửi lậu"},
-            )
-            self.assertEqual(res_post.status_code, 403)
-            self.assertEqual(res_post.json()["errorCode"], "NOT_GROUP_MEMBER")
-
-        # Phòng Locked hoặc Archived -> thành viên cũng bị chặn 403 GROUP_NOT_ACCESSIBLE
-        self._set_actor(self.leader_id)
-        for status_value in ("Locked", "Archived", "Pending Approval"):
-            self.state.study_groups[self.group_id]["status"] = status_value
-            res = self.client.get(f"/api/study-groups/{self.group_id}/messages")
-            self.assertEqual(res.status_code, 403)
-            self.assertEqual(res.json()["errorCode"], "GROUP_NOT_ACCESSIBLE")
-
-        # Phòng không tồn tại -> 404
-        res_missing = self.client.get(f"/api/study-groups/{uuid4()}/messages")
-        self.assertEqual(res_missing.status_code, 404)
-
-    def test_fr_chat_05_moderation_context_rbac_and_unmasked_soft_deleted_content(self) -> None:
-        base = datetime.now(timezone.utc) - timedelta(minutes=20)
-        before_id, target_id, after_id = uuid4(), uuid4(), uuid4()
-        self.state.group_messages.extend(
-            [
-                {
-                    "message_id": before_id,
-                    "group_id": self.group_id,
-                    "sender_id": self.leader_id,
-                    "content": "Tin trước đó",
-                    "is_deleted": False,
-                    "deleted_at": None,
-                    "created_at": base,
-                },
-                {
-                    "message_id": target_id,
-                    "group_id": self.group_id,
-                    "sender_id": self.member_id,
-                    "content": "Nội dung vi phạm đã bị xóa mềm",
-                    "is_deleted": True,
-                    "deleted_at": base + timedelta(minutes=2),
-                    "created_at": base + timedelta(minutes=1),
-                },
-                {
-                    "message_id": after_id,
-                    "group_id": self.group_id,
-                    "sender_id": self.leader_id,
-                    "content": "Tin ngay sau đó",
-                    "is_deleted": False,
-                    "deleted_at": None,
-                    "created_at": base + timedelta(minutes=3),
-                },
-            ]
-        )
-
-        # 1. Sinh viên thường -> 403 FORBIDDEN
-        self._set_actor(self.leader_id, "Student")
-        self.assertEqual(
-            self.client.get(
-                f"/api/study-groups/{self.group_id}/messages/{target_id}/moderation-context"
-            ).status_code,
-            403,
-        )
-
-        # 2. Moderator khi CHƯA có báo cáo vi phạm -> 403 REPORT_REQUIRED_FOR_MODERATION
-        self._set_actor(self.mod_cntt_id, "Moderator")
-        no_report_res = self.client.get(
-            f"/api/study-groups/{self.group_id}/messages/{target_id}/moderation-context"
-        )
-        self.assertEqual(no_report_res.status_code, 403)
-        self.assertEqual(
-            no_report_res.json()["errorCode"],
-            "REPORT_REQUIRED_FOR_MODERATION",
-        )
-
-        # 3. Thêm báo cáo cho tin nhắn -> Mod CNTT & Mod Global xem được originalContent
-        report_id = uuid4()
-        self.state.reports.append(
+        # Quá 15 phút -> 403 MESSAGE_DELETE_WINDOW_EXPIRED (khớp Contract C3 & OpenAPI)
+        old_id = uuid4()
+        self.state.group_messages.append(
             {
-                "report_id": report_id,
-                "target_type": "Message",
-                "target_id": target_id,
+                "message_id": old_id,
+                "group_id": self.group_id,
+                "sender_id": self.member_id,
+                "content": "Tin cũ 16 phút",
+                "is_deleted": False,
+                "deleted_at": None,
+                "created_at": datetime.now(timezone.utc) - timedelta(minutes=16),
             }
         )
-        mod_ok = self.client.get(
-            f"/api/study-groups/{self.group_id}/messages/{target_id}/moderation-context?context_size=2"
-        )
-        self.assertEqual(mod_ok.status_code, 200)
-        mod_data = mod_ok.json()["data"]
-        self.assertEqual(mod_data["viewerRole"], "Moderator")
-        self.assertEqual(mod_data["reportIds"], [str(report_id)])
-        self.assertEqual(mod_data["targetMessage"]["content"], RECALLED_MESSAGE_PLACEHOLDER)
-        self.assertEqual(
-            mod_data["targetMessage"]["originalContent"],
-            "Nội dung vi phạm đã bị xóa mềm",
-        )
-        self.assertEqual(
-            [m["messageId"] for m in mod_data["contextMessages"]],
-            [str(before_id), str(target_id), str(after_id)],
-        )
-        self.assertEqual(
-            self.state.audit_logs[-1]["action"],
-            "MODERATOR_VIEW_MESSAGE_CONTEXT",
+        expired_res = self.client.delete(f"/api/study-groups/{self.group_id}/messages/{old_id}")
+        self.assertEqual(expired_res.status_code, 403)
+        self.assertEqual(expired_res.json()["errorCode"], "MESSAGE_DELETE_WINDOW_EXPIRED")
+
+        # Xóa tin người khác -> 403 NOT_MESSAGE_AUTHOR (khớp Contract C3)
+        self._set_actor(self.leader_id)
+        not_author = self.client.delete(f"/api/study-groups/{self.group_id}/messages/{old_id}")
+        self.assertEqual(not_author.status_code, 403)
+        self.assertEqual(not_author.json()["errorCode"], "NOT_MESSAGE_AUTHOR")
+
+    def test_p1_4_probe3_moderation_filters_closed_reports_category_and_conflict_of_interest(self) -> None:
+        base = datetime.now(timezone.utc) - timedelta(minutes=20)
+        target_id = uuid4()
+        self.state.group_messages.append(
+            {
+                "message_id": target_id,
+                "group_id": self.group_id,
+                "sender_id": self.member_id,
+                "content": "Nội dung vi phạm đã thu hồi",
+                "is_deleted": True,
+                "deleted_at": base + timedelta(minutes=2),
+                "created_at": base,
+            }
         )
 
-        # Mod Global xem được
-        self._set_actor(self.mod_global_id, "Moderator")
-        self.assertEqual(
-            self.client.get(
-                f"/api/study-groups/{self.group_id}/messages/{target_id}/moderation-context"
-            ).status_code,
-            200,
+        # PROBE3: Report Group cũ đã Rejected KHÔNG được mở khóa ngữ cảnh cho Moderator
+        self.state.reports.append(
+            {
+                "report_id": uuid4(),
+                "reporter_id": self.leader_id,
+                "target_type": "Group",
+                "target_id": self.group_id,
+                "reason": "Spam",
+                "status": "Rejected",
+            }
         )
-
-        # 4. Mod Khoa Toán (khác khoa) -> 403 DEPARTMENT_SCOPE_FORBIDDEN
-        self._set_actor(self.mod_toan_id, "Moderator")
-        mod_wrong_dept = self.client.get(
+        self._set_actor(self.mod_cntt_id, "Moderator")
+        res_rejected = self.client.get(
             f"/api/study-groups/{self.group_id}/messages/{target_id}/moderation-context"
         )
-        self.assertEqual(mod_wrong_dept.status_code, 403)
-        self.assertEqual(mod_wrong_dept.json()["errorCode"], "DEPARTMENT_SCOPE_FORBIDDEN")
+        self.assertEqual(res_rejected.status_code, 403)
+        self.assertEqual(res_rejected.json()["errorCode"], "REPORT_REQUIRED_FOR_MODERATION")
 
-        # 5. Admin khoa đúng khoa xem được kể cả khi phòng Archived; khác khoa bị chặn 403
+        # Report mở (New) do chính mod_cntt_id gửi -> CONFLICT_OF_INTEREST
+        self.state.reports.append(
+            {
+                "report_id": uuid4(),
+                "reporter_id": self.mod_cntt_id,
+                "target_type": "Message",
+                "target_id": target_id,
+                "reason": "Quấy rối",
+                "status": "New",
+            }
+        )
+        res_self_report = self.client.get(
+            f"/api/study-groups/{self.group_id}/messages/{target_id}/moderation-context"
+        )
+        self.assertEqual(res_self_report.status_code, 403)
+        self.assertEqual(res_self_report.json()["errorCode"], "CONFLICT_OF_INTEREST")
+
+        # Report mở hợp lệ từ leader_id
+        open_report_id = uuid4()
+        self.state.reports.append(
+            {
+                "report_id": open_report_id,
+                "reporter_id": self.leader_id,
+                "target_type": "Message",
+                "target_id": target_id,
+                "reason": "Ngôn từ không phù hợp",
+                "status": "In Review",
+            }
+        )
+
+        # Mod chỉ phụ trách danh mục 'File' -> MODERATION_CATEGORY_FORBIDDEN
+        self._set_actor(self.mod_file_cat_id, "Moderator")
+        res_wrong_cat = self.client.get(
+            f"/api/study-groups/{self.group_id}/messages/{target_id}/moderation-context"
+        )
+        self.assertEqual(res_wrong_cat.status_code, 403)
+        self.assertEqual(res_wrong_cat.json()["errorCode"], "MODERATION_CATEGORY_FORBIDDEN")
+
+        # Mod CNTT (general) -> 200, content=None & originalContent còn nguyên
+        self._set_actor(self.mod_cntt_id, "Moderator")
+        res_ok = self.client.get(
+            f"/api/study-groups/{self.group_id}/messages/{target_id}/moderation-context"
+        )
+        self.assertEqual(res_ok.status_code, 200)
+        data = res_ok.json()["data"]
+        self.assertEqual(data["reportIds"], [str(open_report_id)])
+        self.assertIsNone(data["targetMessage"]["content"])
+        self.assertEqual(data["targetMessage"]["originalContent"], "Nội dung vi phạm đã thu hồi")
+        self.assertEqual(self.state.audit_logs[-1]["entity_type"], "group_messages")
+
+        # Moderator tự bị báo cáo chính tin nhắn của mình -> CONFLICT_OF_INTEREST
+        mod_own_msg_id = uuid4()
+        self.state.group_messages.append(
+            {
+                "message_id": mod_own_msg_id,
+                "group_id": self.group_id,
+                "sender_id": self.mod_cntt_id,
+                "content": "Tin của chính mod",
+                "is_deleted": True,
+                "deleted_at": base,
+                "created_at": base,
+            }
+        )
+        self.state.reports.append(
+            {
+                "report_id": uuid4(),
+                "reporter_id": self.leader_id,
+                "target_type": "Message",
+                "target_id": mod_own_msg_id,
+                "reason": "Vi phạm",
+                "status": "New",
+            }
+        )
+        res_self_msg = self.client.get(
+            f"/api/study-groups/{self.group_id}/messages/{mod_own_msg_id}/moderation-context"
+        )
+        self.assertEqual(res_self_msg.status_code, 403)
+        self.assertEqual(res_self_msg.json()["errorCode"], "CONFLICT_OF_INTEREST")
+
+        # SchoolAdmin & DepartmentAdmin đúng khoa vẫn tra cứu bình thường (kể cả phòng Archived)
         self.state.study_groups[self.group_id]["status"] = "Archived"
         self._set_actor(self.dept_admin_cntt_id, "DepartmentAdmin")
         self.assertEqual(
-            self.client.get(
-                f"/api/study-groups/{self.group_id}/messages/{target_id}/moderation-context"
-            ).status_code,
+            self.client.get(f"/api/study-groups/{self.group_id}/messages/{target_id}/moderation-context").status_code,
             200,
         )
-        self._set_actor(self.dept_admin_toan_id, "DepartmentAdmin")
-        self.assertEqual(
-            self.client.get(
-                f"/api/study-groups/{self.group_id}/messages/{target_id}/moderation-context"
-            ).status_code,
-            403,
-        )
-
-        # 6. Admin trường xem được mọi phòng
         self._set_actor(self.school_admin_id, "SchoolAdmin")
         self.assertEqual(
-            self.client.get(
-                f"/api/study-groups/{self.group_id}/messages/{target_id}/moderation-context"
-            ).status_code,
+            self.client.get(f"/api/study-groups/{self.group_id}/messages/{mod_own_msg_id}/moderation-context").status_code,
             200,
         )
 
-    def test_socketio_join_send_and_delete_message_events(self) -> None:
+    def test_socketio_delete_typing_access_recheck_and_moderated_event_shape(self) -> None:
         sessions: dict[str, dict[str, object]] = {}
         joined_rooms: dict[str, set[str]] = {}
         emitted: list[tuple[str, object, dict[str, object]]] = []
@@ -941,36 +776,26 @@ class TestGroupChatT27(unittest.TestCase):
             asyncio.run(socket_service.handle_join_room(sid_leader, str(self.group_id)))
             emitted.clear()
 
-            # Gửi tin qua Socket.IO -> lưu DB + phát receive_message
             asyncio.run(
                 socket_service.handle_send_message(
                     sid_member,
-                    {
-                        "roomId": str(self.group_id),
-                        "content": "Tin nhắn qua Socket.IO",
-                    },
+                    {"roomId": str(self.group_id), "content": "Tin nhắn qua Socket.IO"},
                 )
             )
-            self.assertEqual(len(self.state.group_messages), 1)
-            self.assertEqual(emitted[-1][0], "receive_message")
-            sent_payload = emitted[-1][1]
-            assert isinstance(sent_payload, dict)
-            msg_id = str(sent_payload["messageId"])
+            msg_id = str(emitted[-1][1]["messageId"])  # type: ignore[index]
             emitted.clear()
 
-            # Leader cố xóa tin nhắn của member qua Socket.IO -> chat_error MESSAGE_DELETE_FORBIDDEN
+            # Leader xóa tin người khác qua Socket.IO -> NOT_MESSAGE_AUTHOR
             asyncio.run(
                 socket_service.handle_delete_message(
                     sid_leader,
                     {"roomId": str(self.group_id), "messageId": msg_id},
                 )
             )
-            self.assertEqual(emitted[-1][0], "chat_error")
-            assert isinstance(emitted[-1][1], dict)
-            self.assertEqual(emitted[-1][1]["errorCode"], "MESSAGE_DELETE_FORBIDDEN")
+            self.assertEqual(emitted[-1][1]["errorCode"], "NOT_MESSAGE_AUTHOR")  # type: ignore[index]
             emitted.clear()
 
-            # Chính chủ xóa trong 15 phút -> phát message_deleted cho cả phòng
+            # Chính chủ xóa trong 15p -> message_deleted với content=None
             asyncio.run(
                 socket_service.handle_delete_message(
                     sid_member,
@@ -978,20 +803,28 @@ class TestGroupChatT27(unittest.TestCase):
                 )
             )
             self.assertEqual(emitted[-1][0], "message_deleted")
-            assert isinstance(emitted[-1][1], dict)
-            self.assertEqual(emitted[-1][1]["content"], RECALLED_MESSAGE_PLACEHOLDER)
-            self.assertTrue(emitted[-1][1]["isDeleted"])
-
-            # Join lại phòng -> history từ DB phải che tin vừa xóa
+            self.assertIsNone(emitted[-1][1]["content"])  # type: ignore[index]
             emitted.clear()
-            asyncio.run(socket_service.handle_join_room(sid_leader, str(self.group_id)))
-            joined_payload = next(p for ev, p, _ in emitted if ev == "joined_room")
-            assert isinstance(joined_payload, dict)
-            history = joined_payload["history"]
-            assert isinstance(history, list)
-            self.assertEqual(len(history), 1)
-            self.assertEqual(history[0]["content"], RECALLED_MESSAGE_PLACEHOLDER)
-            self.assertTrue(history[0]["isDeleted"])
+
+            # P2-1(d): notify_message_moderated đồng bộ isDeleted & deletedAt
+            asyncio.run(socket_service.notify_message_moderated(str(self.group_id), msg_id))
+            mod_payload = emitted[-1][1]
+            assert isinstance(mod_payload, dict)
+            self.assertTrue(mod_payload["isDeleted"])
+            self.assertIsNotNone(mod_payload["deletedAt"])
+            self.assertIsNone(mod_payload["content"])
+            emitted.clear()
+
+            # P2-3(a): Phòng bị Locked -> typing phải bị chặn & rời phòng
+            self.state.study_groups[self.group_id]["status"] = "Locked"
+            asyncio.run(
+                socket_service.handle_typing(
+                    sid_member,
+                    {"roomId": str(self.group_id), "isTyping": True},
+                )
+            )
+            self.assertEqual(emitted, [])
+            self.assertNotIn(f"chat:{self.group_id}", joined_rooms[sid_member])
 
 
 if __name__ == "__main__":

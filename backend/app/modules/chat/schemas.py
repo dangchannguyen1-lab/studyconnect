@@ -6,12 +6,15 @@ from uuid import UUID
 from pydantic import AliasChoices, BaseModel, ConfigDict, Field, field_validator
 
 MAX_MESSAGE_CONTENT_LENGTH = 2000
-DEFAULT_MESSAGE_LIMIT = 50
+DEFAULT_MESSAGE_LIMIT = 30
 MAX_MESSAGE_LIMIT = 100
 DEFAULT_DELETE_WINDOW_MINUTES = 15
 DEFAULT_MODERATION_CONTEXT_SIZE = 5
 MAX_MODERATION_CONTEXT_SIZE = 20
-RECALLED_MESSAGE_PLACEHOLDER = "Tin nhắn đã được thu hồi"
+MIN_VALID_ACTIVITY_LENGTH = 5
+VALID_ACTIVITY_COOLDOWN_SECONDS = 5
+VALID_ACTIVITY_DUPLICATE_WINDOW_MINUTES = 5
+OPEN_MODERATION_REPORT_STATUSES = ("New", "In Review", "Escalated")
 
 
 class SendMessageRequest(BaseModel):
@@ -51,6 +54,30 @@ class ActiveSenderInfo:
     full_name: str
     avatar_url: str | None
     group_role: str
+
+
+@dataclass(frozen=True)
+class RoleAssignmentRecord:
+    role: str
+    department_id: UUID | None
+    assigned_category: str | None
+
+
+@dataclass(frozen=True)
+class RelatedReportRecord:
+    report_id: UUID
+    reporter_id: UUID
+    target_type: str
+    target_id: UUID
+    reason: str
+    status: str
+
+
+@dataclass(frozen=True)
+class RecentSenderMessage:
+    content: str
+    within_burst_cooldown: bool
+    within_duplicate_window: bool
 
 
 @dataclass(frozen=True)
@@ -105,10 +132,24 @@ class SendMessageInput:
 
 
 @dataclass(frozen=True)
+class InsertMessageParams:
+    group_id: UUID
+    sender_id: UUID
+    content: str
+
+
+@dataclass(frozen=True)
 class DeleteMessageInput:
     group_id: UUID
     message_id: UUID
     actor_id: UUID
+
+
+@dataclass(frozen=True)
+class LockMessageParams:
+    group_id: UUID
+    message_id: UUID
+    window_minutes: int
 
 
 @dataclass(frozen=True)
@@ -126,6 +167,13 @@ class MessageQueryParams:
     limit: int
     cursor: MessageCursor | None = None
     direction: str = "latest"
+
+
+@dataclass(frozen=True)
+class ModerationAuthContext:
+    group: GroupInfo
+    target: MessageRecord
+    actor_id: UUID
 
 
 @dataclass(frozen=True)

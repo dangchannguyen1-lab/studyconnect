@@ -756,7 +756,7 @@ class TestSocketIOAndASGIApp(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(typing_events_b[0]["senderId"], str(user_a))
                 self.assertEqual(typing_events_b[0]["senderName"], "Minh Tuấn")
 
-                # 6. Chuẩn hóa fileUrl="   " -> None & chống mạo danh senderId/senderName trong send_message
+                # 6. Chuẩn hóa fileUrl="   " -> bỏ qua & ghép fileUrl vào content nhất quán với DB reload
                 await client_a.emit(
                     "send_message",
                     {
@@ -768,7 +768,8 @@ class TestSocketIOAndASGIApp(unittest.IsolatedAsyncioTestCase):
                     },
                 )
                 await asyncio.wait_for(asyncio.gather(msg_event_a.wait(), msg_event_b.wait()), timeout=5)
-                self.assertIsNone(received_b["fileUrl"])
+                self.assertEqual(received_b["content"], "Tin nhắn không đính kèm file")
+                self.assertNotIn("fileUrl", received_b)
                 self.assertEqual(received_b["senderId"], str(user_a))
                 self.assertEqual(received_b["senderName"], "Minh Tuấn")
                 msg_event_a.clear()
@@ -783,10 +784,13 @@ class TestSocketIOAndASGIApp(unittest.IsolatedAsyncioTestCase):
                     },
                 )
                 await asyncio.wait_for(asyncio.gather(msg_event_a.wait(), msg_event_b.wait()), timeout=5)
-                self.assertEqual(received_a["content"], "Chào mọi người!")
                 self.assertEqual(
-                    received_b["fileUrl"],
-                    "https://res.cloudinary.com/demo/raw/upload/test.pdf",
+                    received_a["content"],
+                    "Chào mọi người!\nhttps://res.cloudinary.com/demo/raw/upload/test.pdf",
+                )
+                self.assertEqual(
+                    received_b["content"],
+                    "Chào mọi người!\nhttps://res.cloudinary.com/demo/raw/upload/test.pdf",
                 )
 
                 # 7. leave_room không ảnh hưởng room nội bộ của phòng khác

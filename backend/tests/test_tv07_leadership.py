@@ -547,6 +547,9 @@ class _FakeConnection:
                 )
             return _FakeResult(rows)
 
+        if "within_burst_cooldown" in sql and "FROM group_messages" in sql:
+            return _FakeResult([])
+
         if "INSERT INTO group_messages" in sql:
             group_id, sender_id, content = args
             msg_id = uuid4()

@@ -13,15 +13,22 @@ from app.modules.chat.schemas import (
     DEFAULT_MESSAGE_LIMIT,
     DeleteMessageInput,
     GroupInfo,
+    InsertMessageParams,
     ListMessagesInput,
+    LockMessageParams,
+    LockedMessage,
     MAX_MESSAGE_CONTENT_LENGTH,
     MAX_MESSAGE_LIMIT,
     MAX_MODERATION_CONTEXT_SIZE,
+    MIN_VALID_ACTIVITY_LENGTH,
     MessageCursor,
     MessageQueryParams,
     MessageRecord,
+    ModerationAuthContext,
     ModerationContextInput,
-    RECALLED_MESSAGE_PLACEHOLDER,
+    OPEN_MODERATION_REPORT_STATUSES,
+    RelatedReportRecord,
+    RoleAssignmentRecord,
     SendMessageInput,
 )
 
@@ -36,8 +43,13 @@ def _format_iso_utc(value: datetime | None) -> str | None:
     return value.astimezone(timezone.utc).isoformat().replace("+00:00", "Z")
 
 
-def _require_accessible_group(connection: Any, group_id: UUID) -> GroupInfo:
-    group = repository.fetch_group_info(connection, group_id)
+def _require_accessible_group(
+    connection: Any,
+    group_id: UUID,
+    *,
+    for_share: bool = False,
+) -> GroupInfo:
+    group = repository.fetch_group_info(connection, group_id, for_share=for_share)
     if group is None:
         raise AppError(404, "GROUP_NOT_FOUND", "Không tìm thấy phòng học.")
     if group.status not in _ACCESSIBLE_GROUP_STATUSES:
@@ -53,9 +65,16 @@ def _require_active_member(
     connection: Any,
     group_id: UUID,
     user_id: UUID,
+    *,
+    for_share: bool = False,
 ) -> ActiveSenderInfo:
     """[OPEN-05] Thu hồi quyền ngay lập tức với người đã rời nhóm hoặc không phải thành viên."""
-    member = repository.fetch_active_member_info(connection, group_id, user_id)
+    member = repository.fetch_active_member_info(
+        connection,
+        group_id,
+        user_id,
+        for_share=for_share,
+    )
     if member is None:
         raise AppError(
             403,
@@ -69,7 +88,7 @@ def _serialize_member_message(
     record: MessageRecord,
     viewer_id: UUID | None = None,
 ) -> dict[str, Any]:
-    """[FR-CHAT-02, FR-CHAT-04] Ẩn nội dung gốc khi tin đã soft-delete trên giao diện thành viên."""
+    """[FR-CHAT-02, FR-CHAT-04, Contract C3] Tin đã soft-delete trả content=None để FE tự render."""
     created_iso = _format_iso_utc(record.created_at)
     can_delete = (
         viewer_id is not None
@@ -85,10 +104,9 @@ def _serialize_member_message(
         "senderName": record.sender_name,
         "senderAvatarUrl": record.sender_avatar_url,
         "senderGroupRole": record.sender_group_role,
+        "groupRole": record.sender_group_role,
         "senderIsActiveMember": record.sender_is_active_member,
-        "content": (
-            RECALLED_MESSAGE_PLACEHOLDER if record.is_deleted else record.content
-        ),
+        "content": None if record.is_deleted else record.content,
         "isDeleted": record.is_deleted,
         "deletedAt": _format_iso_utc(record.deleted_at),
         "createdAt": created_iso,
@@ -98,10 +116,25 @@ def _serialize_member_message(
 
 
 def _serialize_moderation_message(record: MessageRecord) -> dict[str, Any]:
-    """[FR-CHAT-05] Trả đầy đủ nội dung gốc (kể cả tin đã soft-delete) cho kiểm duyệt."""
+    """[FR-CHAT-05] Trả đầy đủ originalContent (kể cả tin đã soft-delete) cho kiểm duyệt."""
     payload = _serialize_member_message(record, viewer_id=None)
     payload["originalContent"] = record.content
     return payload
+
+
+def _lookup_cursor_or_404(
+    connection: Any,
+    group_id: UUID,
+    cursor_id: UUID,
+) -> MessageCursor:
+    cursor = repository.fetch_message_cursor(connection, group_id, cursor_id)
+    if cursor is None:
+        raise AppError(
+            404,
+            "CURSOR_MESSAGE_NOT_FOUND",
+            "Không tìm thấy tin nhắn mốc phân trang trong phòng này.",
+        )
+    return cursor
 
 
 def _resolve_list_query(
@@ -116,54 +149,13 @@ def _resolve_list_query(
             "Không thể truyền đồng thời hai tham số before và after.",
         )
     bounded_limit = max(1, min(payload.limit, MAX_MESSAGE_LIMIT))
-
     if payload.before_id is not None:
-        cursor = repository.fetch_message_cursor(
-            connection,
-            payload.group_id,
-            payload.before_id,
-        )
-        if cursor is None:
-            raise AppError(
-                404,
-                "CURSOR_MESSAGE_NOT_FOUND",
-                "Không tìm thấy tin nhắn mốc phân trang trong phòng này.",
-            )
-        return MessageQueryParams(
-            group_id=payload.group_id,
-            window_minutes=window_minutes,
-            limit=bounded_limit,
-            cursor=cursor,
-            direction="before",
-        )
-
+        cursor = _lookup_cursor_or_404(connection, payload.group_id, payload.before_id)
+        return MessageQueryParams(payload.group_id, window_minutes, bounded_limit, cursor, "before")
     if payload.after_id is not None:
-        cursor = repository.fetch_message_cursor(
-            connection,
-            payload.group_id,
-            payload.after_id,
-        )
-        if cursor is None:
-            raise AppError(
-                404,
-                "CURSOR_MESSAGE_NOT_FOUND",
-                "Không tìm thấy tin nhắn mốc đồng bộ trong phòng này.",
-            )
-        return MessageQueryParams(
-            group_id=payload.group_id,
-            window_minutes=window_minutes,
-            limit=bounded_limit,
-            cursor=cursor,
-            direction="after",
-        )
-
-    return MessageQueryParams(
-        group_id=payload.group_id,
-        window_minutes=window_minutes,
-        limit=bounded_limit,
-        cursor=None,
-        direction="latest",
-    )
+        cursor = _lookup_cursor_or_404(connection, payload.group_id, payload.after_id)
+        return MessageQueryParams(payload.group_id, window_minutes, bounded_limit, cursor, "after")
+    return MessageQueryParams(payload.group_id, window_minutes, bounded_limit, None, "latest")
 
 
 def list_group_messages(
@@ -187,12 +179,11 @@ def list_group_messages(
     if query_params.direction in ("latest", "before"):
         page_rows.reverse()
 
-    items = [
-        _serialize_member_message(record, viewer_id=payload.viewer_id)
-        for record in page_rows
-    ]
+    items = [_serialize_member_message(rec, payload.viewer_id) for rec in page_rows]
     oldest_id = items[0]["messageId"] if items else None
-    latest_id = items[-1]["messageId"] if items else None
+    latest_id = items[-1]["messageId"] if items else (
+        str(payload.after_id) if payload.after_id is not None else None
+    )
     return {
         "groupId": str(payload.group_id),
         "deleteWindowMinutes": window_minutes,
@@ -205,23 +196,14 @@ def list_group_messages(
 
 def list_recent_messages_for_socket(
     pool: ConnectionPool,
-    group_id: UUID,
-    viewer_id: UUID,
-    limit: int = DEFAULT_MESSAGE_LIMIT,
+    payload: ListMessagesInput,
 ) -> list[dict[str, Any]]:
     """Tải nhanh lịch sử tin nhắn gần nhất từ PostgreSQL khi Socket.IO join_room."""
-    result = list_group_messages(
-        pool,
-        ListMessagesInput(
-            group_id=group_id,
-            viewer_id=viewer_id,
-            limit=limit,
-        ),
-    )
-    return list(result["items"])
+    return list(list_group_messages(pool, payload)["items"])
 
 
 def _normalize_message_content(content: str, file_url: str | None) -> str:
+    """[P1-2] Ghép fileUrl (nếu có) vào content để nhất quán giữa Socket live và DB reload."""
     cleaned = content.strip()
     if len(cleaned) > MAX_MESSAGE_CONTENT_LENGTH:
         raise AppError(
@@ -229,44 +211,71 @@ def _normalize_message_content(content: str, file_url: str | None) -> str:
             "MESSAGE_TOO_LONG",
             f"Nội dung tin nhắn tối đa {MAX_MESSAGE_CONTENT_LENGTH} ký tự.",
         )
+    cleaned_url = file_url.strip() if isinstance(file_url, str) and file_url.strip() else None
+    if cleaned and cleaned_url:
+        return f"{cleaned}\n{cleaned_url}"
     if cleaned:
         return cleaned
-    if file_url:
-        return file_url
+    if cleaned_url:
+        return cleaned_url
     raise AppError(400, "EMPTY_MESSAGE", "Nội dung tin nhắn không được để trống.")
+
+
+def _normalize_for_spam_check(text: str) -> str:
+    return " ".join(text.strip().split()).lower()
+
+
+def _should_touch_group_activity(
+    connection: Any,
+    payload: SendMessageInput,
+    stored_content: str,
+) -> bool:
+    """[BR-12, OPEN-11] Kiểm tra tương tác hợp lệ trong DB transaction (chống spam & đa worker)."""
+    normalized = _normalize_for_spam_check(stored_content)
+    if len(normalized) < MIN_VALID_ACTIVITY_LENGTH:
+        return False
+
+    previous = repository.fetch_last_sender_message(
+        connection,
+        payload.group_id,
+        payload.sender_id,
+    )
+    if previous is None:
+        return True
+    if previous.within_burst_cooldown:
+        return False
+    if previous.within_duplicate_window and _normalize_for_spam_check(previous.content) == normalized:
+        return False
+    return True
 
 
 def send_group_message(
     pool: ConnectionPool,
     payload: SendMessageInput,
-    *,
-    counts_as_valid_activity: bool = True,
 ) -> dict[str, Any]:
     """[FR-CHAT-01..02, BR-12] Lưu tin nhắn DB & reset mốc 14 ngày khi là tương tác hợp lệ."""
     stored_content = _normalize_message_content(payload.content, payload.file_url)
-    display_content = payload.content.strip()
 
     with pool.connection() as connection:
         with connection.transaction():
-            _require_accessible_group(connection, payload.group_id)
+            _require_accessible_group(connection, payload.group_id, for_share=True)
             sender = _require_active_member(
                 connection,
                 payload.group_id,
                 payload.sender_id,
+                for_share=True,
             )
+            counts_as_valid = _should_touch_group_activity(connection, payload, stored_content)
             message_id, created_at = repository.insert_group_message(
                 connection,
-                payload.group_id,
-                payload.sender_id,
-                stored_content,
+                InsertMessageParams(payload.group_id, payload.sender_id, stored_content),
             )
-            # [BR-12, OPEN-11] Không reset mốc 14 ngày với spam ngắn/lặp;
-            # không tăng thủ công contribution_metrics.valid_messages_cnt vì T-23 tự tính từ group_messages.
-            if counts_as_valid_activity:
+            # Không tăng thủ công contribution_metrics.valid_messages_cnt vì T-23 tự tính từ group_messages.
+            if counts_as_valid:
                 repository.touch_group_valid_activity(connection, payload.group_id)
 
     created_iso = _format_iso_utc(created_at)
-    response: dict[str, Any] = {
+    return {
         "messageId": str(message_id),
         "roomId": str(payload.group_id),
         "groupId": str(payload.group_id),
@@ -274,27 +283,46 @@ def send_group_message(
         "senderName": sender.full_name,
         "senderAvatarUrl": sender.avatar_url,
         "senderGroupRole": sender.group_role,
+        "groupRole": sender.group_role,
         "senderIsActiveMember": True,
-        "content": display_content,
-        "fileUrl": payload.file_url,
+        "content": stored_content,
         "isDeleted": False,
         "deletedAt": None,
         "createdAt": created_iso,
         "timestamp": created_iso,
         "canDelete": True,
     }
-    return response
+
+
+def _validate_deletable_message(
+    locked: LockedMessage | None,
+    actor_id: UUID,
+    window_minutes: int,
+) -> LockedMessage:
+    if locked is None:
+        raise AppError(404, "MESSAGE_NOT_FOUND", "Không tìm thấy tin nhắn trong phòng học này.")
+    if locked.sender_id != actor_id:
+        raise AppError(403, "NOT_MESSAGE_AUTHOR", "Bạn chỉ có thể thu hồi tin nhắn do chính mình gửi.")
+    if locked.is_deleted:
+        raise AppError(409, "MESSAGE_ALREADY_DELETED", "Tin nhắn này đã được thu hồi trước đó.")
+    if not locked.within_delete_window:
+        raise AppError(
+            403,
+            "MESSAGE_DELETE_WINDOW_EXPIRED",
+            f"Chỉ được thu hồi tin nhắn trong vòng {window_minutes} phút sau khi gửi.",
+        )
+    return locked
 
 
 def delete_group_message(
     pool: ConnectionPool,
     payload: DeleteMessageInput,
 ) -> dict[str, Any]:
-    """[BR-11, FR-CHAT-04, OPEN-01] Xóa mềm tin nhắn của chính mình trong 15 phút đầu."""
+    """[BR-11, FR-CHAT-04, OPEN-01] Xóa mềm tin nhắn chính chủ trong 15 phút đầu."""
     with pool.connection() as connection:
         with connection.transaction():
-            _require_accessible_group(connection, payload.group_id)
-            _require_active_member(connection, payload.group_id, payload.actor_id)
+            _require_accessible_group(connection, payload.group_id, for_share=True)
+            _require_active_member(connection, payload.group_id, payload.actor_id, for_share=True)
             window_minutes = repository.get_int_config(
                 connection,
                 "message_delete_window_minutes",
@@ -302,79 +330,124 @@ def delete_group_message(
             )
             locked = repository.lock_message_for_delete(
                 connection,
-                payload.group_id,
-                payload.message_id,
-                window_minutes,
+                LockMessageParams(payload.group_id, payload.message_id, window_minutes),
             )
-            if locked is None:
-                raise AppError(
-                    404,
-                    "MESSAGE_NOT_FOUND",
-                    "Không tìm thấy tin nhắn trong phòng học này.",
-                )
-            if locked.sender_id != payload.actor_id:
-                raise AppError(
-                    403,
-                    "MESSAGE_DELETE_FORBIDDEN",
-                    "Bạn chỉ có thể thu hồi tin nhắn do chính mình gửi.",
-                )
-            if locked.is_deleted:
-                raise AppError(
-                    409,
-                    "MESSAGE_ALREADY_DELETED",
-                    "Tin nhắn này đã được thu hồi trước đó.",
-                )
-            if not locked.within_delete_window:
-                raise AppError(
-                    409,
-                    "MESSAGE_DELETE_WINDOW_EXPIRED",
-                    f"Chỉ được thu hồi tin nhắn trong vòng {window_minutes} phút sau khi gửi.",
-                )
-
-            deleted_at = repository.soft_delete_message(connection, locked.message_id)
+            verified = _validate_deletable_message(locked, payload.actor_id, window_minutes)
+            deleted_at = repository.soft_delete_message(connection, verified.message_id)
             repository.insert_audit_log(
                 connection,
                 AuditLogInput(
                     actor_id=payload.actor_id,
                     action="SOFT_DELETE_MESSAGE",
-                    entity_type="group_message",
-                    entity_id=locked.message_id,
-                    metadata={
-                        "group_id": str(payload.group_id),
-                        "window_minutes": window_minutes,
-                    },
+                    entity_type="group_messages",
+                    entity_id=verified.message_id,
+                    metadata={"group_id": str(payload.group_id), "window_minutes": window_minutes},
                 ),
             )
 
     return {
-        "messageId": str(locked.message_id),
+        "messageId": str(verified.message_id),
         "roomId": str(payload.group_id),
         "groupId": str(payload.group_id),
-        "content": RECALLED_MESSAGE_PLACEHOLDER,
+        "content": None,
         "isDeleted": True,
         "deletedAt": _format_iso_utc(deleted_at),
         "canDelete": False,
     }
 
 
+def _normalize_category(raw_category: str | None) -> str | None:
+    if not raw_category:
+        return None
+    cleaned = raw_category.strip()
+    if not cleaned or cleaned.lower() == "general":
+        return None
+    return cleaned.lower()
+
+
+def _matches_category(raw_category: str | None, report: RelatedReportRecord) -> bool:
+    category = _normalize_category(raw_category)
+    if category is None:
+        return True
+    return category in report.reason.lower() or category in report.target_type.lower()
+
+
+def _authorize_moderator_reports(
+    mod_assignments: list[RoleAssignmentRecord],
+    reports: list[RelatedReportRecord],
+    context: ModerationAuthContext,
+) -> list[UUID]:
+    in_dept = [
+        a
+        for a in mod_assignments
+        if a.department_id is None
+        or (context.group.department_id is not None and a.department_id == context.group.department_id)
+    ]
+    if not in_dept:
+        raise AppError(
+            403,
+            "DEPARTMENT_SCOPE_FORBIDDEN",
+            "Bạn không có quyền kiểm duyệt tin nhắn ngoài phạm vi khoa được giao.",
+        )
+
+    open_reports = [r for r in reports if r.status in OPEN_MODERATION_REPORT_STATUSES]
+    if not open_reports:
+        raise AppError(
+            403,
+            "REPORT_REQUIRED_FOR_MODERATION",
+            "Người kiểm duyệt chỉ được truy xuất ngữ cảnh khi có báo cáo vi phạm đang mở.",
+        )
+
+    matched = [r for r in open_reports if any(_matches_category(a.assigned_category, r) for a in in_dept)]
+    if not matched:
+        raise AppError(
+            403,
+            "MODERATION_CATEGORY_FORBIDDEN",
+            "Báo cáo không thuộc danh mục kiểm duyệt được phân công cho bạn.",
+        )
+
+    if context.target.sender_id == context.actor_id:
+        raise AppError(
+            403,
+            "CONFLICT_OF_INTEREST",
+            "Không thể tự kiểm duyệt ngữ cảnh tin nhắn do chính bạn gửi.",
+        )
+    non_self_reports = [r for r in matched if r.reporter_id != context.actor_id]
+    if not non_self_reports:
+        raise AppError(
+            403,
+            "CONFLICT_OF_INTEREST",
+            "Không thể tự kiểm duyệt báo cáo vi phạm do chính bạn gửi.",
+        )
+    return [r.report_id for r in non_self_reports]
+
+
 def _authorize_moderation_viewer(
     connection: Any,
-    group: GroupInfo,
-    actor_id: UUID,
-    message_id: UUID,
+    context: ModerationAuthContext,
 ) -> tuple[str, list[UUID]]:
-    """[FR-CHAT-05, OPEN-08, OPEN-09] Kiểm tra thẩm quyền truy xuất ngữ cảnh kiểm duyệt."""
-    assignments = repository.fetch_user_role_assignments(connection, actor_id)
-    roles = {role for role, _ in assignments}
-    report_ids = repository.list_related_report_ids(connection, group.group_id, message_id)
+    """[FR-CHAT-05, OPEN-08, OPEN-09] Kiểm tra thẩm quyền, phạm vi, danh mục & xung đột lợi ích."""
+    assignments = repository.fetch_user_role_assignments(connection, context.actor_id)
+    roles = {item.role for item in assignments}
+    reports = repository.list_related_reports(
+        connection,
+        context.group.group_id,
+        context.target.message_id,
+    )
 
     if "SchoolAdmin" in roles:
-        return "SchoolAdmin", report_ids
+        return "SchoolAdmin", [r.report_id for r in reports]
 
     if "DepartmentAdmin" in roles:
-        managed_depts = {dept for role, dept in assignments if role == "DepartmentAdmin"}
-        if group.department_id is not None and group.department_id in managed_depts:
-            return "DepartmentAdmin", report_ids
+        managed = {item.department_id for item in assignments if item.role == "DepartmentAdmin"}
+        if context.group.department_id is not None and context.group.department_id in managed:
+            if context.target.sender_id == context.actor_id:
+                raise AppError(
+                    403,
+                    "CONFLICT_OF_INTEREST",
+                    "Không thể tự kiểm duyệt ngữ cảnh tin nhắn do chính bạn gửi.",
+                )
+            return "DepartmentAdmin", [r.report_id for r in reports]
         if "Moderator" not in roles:
             raise AppError(
                 403,
@@ -383,29 +456,69 @@ def _authorize_moderation_viewer(
             )
 
     if "Moderator" in roles:
-        mod_depts = {dept for role, dept in assignments if role == "Moderator"}
-        in_scope = (None in mod_depts) or (
-            group.department_id is not None and group.department_id in mod_depts
-        )
-        if not in_scope:
-            raise AppError(
-                403,
-                "DEPARTMENT_SCOPE_FORBIDDEN",
-                "Bạn không có quyền kiểm duyệt tin nhắn ngoài phạm vi khoa được giao.",
-            )
-        if not report_ids:
-            raise AppError(
-                403,
-                "REPORT_REQUIRED_FOR_MODERATION",
-                "Người kiểm duyệt chỉ được truy xuất ngữ cảnh khi tin nhắn hoặc phòng học có báo cáo vi phạm.",
-            )
+        mod_assignments = [item for item in assignments if item.role == "Moderator"]
+        report_ids = _authorize_moderator_reports(mod_assignments, reports, context)
         return "Moderator", report_ids
 
-    raise AppError(
-        403,
-        "FORBIDDEN",
-        "Bạn không có quyền truy xuất ngữ cảnh kiểm duyệt tin nhắn.",
+    raise AppError(403, "FORBIDDEN", "Bạn không có quyền truy xuất ngữ cảnh kiểm duyệt tin nhắn.")
+
+
+_MODERATION_ROLES = frozenset({"SchoolAdmin", "DepartmentAdmin", "Moderator"})
+
+
+def _fetch_surrounding_messages(
+    connection: Any,
+    target: MessageRecord,
+    query_cfg: tuple[int, int],
+) -> list[MessageRecord]:
+    window_minutes, context_size = query_cfg
+    if context_size <= 0:
+        return [target]
+    cursor = MessageCursor(message_id=target.message_id, created_at=target.created_at)
+    before_rows = repository.fetch_group_messages(
+        connection,
+        MessageQueryParams(target.group_id, window_minutes, context_size, cursor, "before"),
+    )[:context_size]
+    before_rows.reverse()
+    after_rows = repository.fetch_group_messages(
+        connection,
+        MessageQueryParams(target.group_id, window_minutes, context_size, cursor, "after"),
+    )[:context_size]
+    return [*before_rows, target, *after_rows]
+
+
+def _load_moderation_bundle(
+    connection: Any,
+    payload: ModerationContextInput,
+    bounded_context: int,
+) -> tuple[GroupInfo, MessageRecord, str, list[UUID], list[MessageRecord]]:
+    assignments = repository.fetch_user_role_assignments(connection, payload.actor_id)
+    if not any(item.role in _MODERATION_ROLES for item in assignments):
+        raise AppError(403, "FORBIDDEN", "Bạn không có quyền truy xuất ngữ cảnh kiểm duyệt tin nhắn.")
+
+    group = repository.fetch_group_info(connection, payload.group_id)
+    if group is None:
+        raise AppError(404, "GROUP_NOT_FOUND", "Không tìm thấy phòng học.")
+    window_minutes = repository.get_int_config(
+        connection,
+        "message_delete_window_minutes",
+        DEFAULT_DELETE_WINDOW_MINUTES,
     )
+    msg_params = LockMessageParams(payload.group_id, payload.message_id, window_minutes)
+    target = repository.fetch_message_record_by_id(connection, msg_params)
+    if target is None:
+        raise AppError(404, "MESSAGE_NOT_FOUND", "Không tìm thấy tin nhắn trong phòng học này.")
+
+    actor_role, report_ids = _authorize_moderation_viewer(
+        connection,
+        ModerationAuthContext(group=group, target=target, actor_id=payload.actor_id),
+    )
+    context_records = _fetch_surrounding_messages(
+        connection,
+        target,
+        (window_minutes, bounded_context),
+    )
+    return group, target, actor_role, report_ids, context_records
 
 
 def get_moderation_message_context(
@@ -417,70 +530,17 @@ def get_moderation_message_context(
 
     with pool.connection() as connection:
         with connection.transaction():
-            group = repository.fetch_group_info(connection, payload.group_id)
-            if group is None:
-                raise AppError(404, "GROUP_NOT_FOUND", "Không tìm thấy phòng học.")
-
-            actor_role, report_ids = _authorize_moderation_viewer(
+            group, target, actor_role, report_ids, context_records = _load_moderation_bundle(
                 connection,
-                group,
-                payload.actor_id,
-                payload.message_id,
+                payload,
+                bounded_context,
             )
-            window_minutes = repository.get_int_config(
-                connection,
-                "message_delete_window_minutes",
-                DEFAULT_DELETE_WINDOW_MINUTES,
-            )
-            target = repository.fetch_message_record_by_id(
-                connection,
-                payload.group_id,
-                payload.message_id,
-                window_minutes,
-            )
-            if target is None:
-                raise AppError(
-                    404,
-                    "MESSAGE_NOT_FOUND",
-                    "Không tìm thấy tin nhắn trong phòng học này.",
-                )
-
-            cursor = MessageCursor(
-                message_id=target.message_id,
-                created_at=target.created_at,
-            )
-            before_rows: list[MessageRecord] = []
-            after_rows: list[MessageRecord] = []
-            if bounded_context > 0:
-                before_rows = repository.fetch_group_messages(
-                    connection,
-                    MessageQueryParams(
-                        group_id=payload.group_id,
-                        window_minutes=window_minutes,
-                        limit=bounded_context,
-                        cursor=cursor,
-                        direction="before",
-                    ),
-                )[:bounded_context]
-                before_rows.reverse()
-
-                after_rows = repository.fetch_group_messages(
-                    connection,
-                    MessageQueryParams(
-                        group_id=payload.group_id,
-                        window_minutes=window_minutes,
-                        limit=bounded_context,
-                        cursor=cursor,
-                        direction="after",
-                    ),
-                )[:bounded_context]
-
             repository.insert_audit_log(
                 connection,
                 AuditLogInput(
                     actor_id=payload.actor_id,
                     action="MODERATOR_VIEW_MESSAGE_CONTEXT",
-                    entity_type="group_message",
+                    entity_type="group_messages",
                     entity_id=target.message_id,
                     metadata={
                         "group_id": str(payload.group_id),
@@ -491,7 +551,6 @@ def get_moderation_message_context(
                 ),
             )
 
-    context_records = [*before_rows, target, *after_rows]
     return {
         "groupId": str(payload.group_id),
         "groupStatus": group.status,
@@ -499,7 +558,5 @@ def get_moderation_message_context(
         "viewerRole": actor_role,
         "reportIds": [str(rid) for rid in report_ids],
         "targetMessage": _serialize_moderation_message(target),
-        "contextMessages": [
-            _serialize_moderation_message(item) for item in context_records
-        ],
+        "contextMessages": [_serialize_moderation_message(item) for item in context_records],
     }
